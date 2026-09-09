@@ -1,0 +1,10 @@
+{
+  "action_id": "demo-1",
+  "principal": { "type": "agent", "id": "support-agent", "tenant": "acme" },
+  "purpose": "customer-support",
+  "resource": "customer",
+  "operation": "customer.search",
+  "sql": "SELECT * FROM customers;",
+  "classification": "INTERNAL",
+  "destination": "support-ui"
+}

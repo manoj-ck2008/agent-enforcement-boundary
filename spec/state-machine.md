@@ -1,0 +1,33 @@
+# State Machine (normative)
+
+Version: 0.1.0
+
+## States
+
+`RECEIVED → IDENTIFIED → NORMALIZED → AUTHORIZED → TRANSFORMED → EXECUTING → OBSERVED → FILTERED → COMMITTING → COMMITTED → RECEIPTED (terminal)`
+
+Terminal failures: `DENIED | INVALID | POLICY_ERROR | TRANSFORMATION_ERROR | EXECUTION_ERROR | RESPONSE_POLICY_ERROR | EFFECT_COMMIT_ERROR | RECEIPT_ERROR | TIMEOUT | CANCELLED`
+
+## Legal transitions
+
+```
+RECEIVED -> IDENTIFIED
+IDENTIFIED -> NORMALIZED | INVALID
+NORMALIZED -> AUTHORIZED | DENIED
+AUTHORIZED -> TRANSFORMED
+TRANSFORMED -> EXECUTING | TRANSFORMATION_ERROR
+EXECUTING -> OBSERVED | EXECUTION_ERROR | TIMEOUT
+OBSERVED -> FILTERED | RESPONSE_POLICY_ERROR
+FILTERED -> COMMITTING | EFFECT_COMMIT_ERROR
+COMMITTING -> COMMITTED | EFFECT_COMMIT_ERROR
+COMMITTED -> RECEIPTED | RECEIPT_ERROR
+DENIED|INVALID|*ERROR|TIMEOUT|CANCELLED -> terminal (MUST NOT transition to EXECUTING/COMMITTED)
+```
+
+## Invariants
+
+- I7: An action MUST NOT reach COMMITTED without traversing AUTHORIZED → TRANSFORMED → EXECUTING → OBSERVED → FILTERED.
+- Runtime MUST reject `DENIED → EXECUTING`, `RECEIVED → COMMITTED`, `EXECUTING → COMMITTED` (skip FILTERED).
+- Every transition MUST emit an OpenTelemetry span + audit event with `{action_id, from, to, policy_hash, capability_id}`.
+- `RECEIPTED` MUST include a verifiable receipt; otherwise transition to `RECEIPT_ERROR`.
+- Retry MUST create a new `EXECUTING` attempt bound to the same `effect_id` + `idempotency_key`; it MUST NOT re-authorize a materially different request without new approval.

@@ -1,0 +1,144 @@
+import { createHash } from 'node:crypto';
+import type { AgentRequest, Capability, Decision, Evaluation, PolicyFile, PolicyRule } from './types.js';
+import { canonicalize, sha256Hex } from './capability.js';
+import { lte } from './classification.js';
+
+export function policyHash(p: PolicyFile): string {
+  return sha256Hex(canonicalize(p));
+}
+
+function ruleMatches(rule: PolicyRule, req: AgentRequest): boolean {
+  if (rule.principal && rule.principal !== '*' && rule.principal !== req.principal.id) return false;
+  if (rule.operation && rule.operation !== '*' && rule.operation !== req.operation) return false;
+  if (rule.when?.purpose && rule.when.purpose !== req.purpose) return false;
+  if (rule.when?.classification_lte && req.classification) {
+    if (!lte(req.classification, rule.when.classification_lte)) return false;
+  }
+  return true;
+}
+
+function buildCapability(rule: PolicyRule, req: AgentRequest, hash: string): Capability {
+  return {
+    capability_version: '1',
+    id: `${req.operation}`,
+    principal: { type: req.principal.type, id: req.principal.id },
+    purpose: req.purpose ? { id: req.purpose } : undefined,
+    resource: { type: req.resource, scope: { tenant: req.principal.tenant ?? 'authorized' } },
+    operation: { type: req.operation },
+    constraints: {
+      max_rows: rule.transform?.max_rows,
+      allowed_fields: rule.transform?.allowed_fields,
+    },
+    data_policy: { maximum_classification: rule.when?.classification_lte ?? 'INTERNAL' },
+    egress: { allowed_destinations: undefined },
+    effects: { type: req.operation.includes('delete') || req.operation.includes('write') || req.operation.includes('send') ? 'WRITE' : 'READ' },
+    approval: { required: rule.require_approval ?? false },
+    policy_version: hash,
+    evidence: { receipt: 'required' },
+  };
+}
+
+/** Deterministic evaluation: forbid-wins, default-deny (I1, I8). */
+export function evaluate(policy: PolicyFile, req: AgentRequest): Evaluation {
+  const hash = policyHash(policy);
+  const matched: string[] = [];
+  const unmatched: string[] = [];
+  let permitRule: PolicyRule | null = null;
+  try {
+    for (const r of policy.rules) {
+      if (ruleMatches(r, req)) {
+        matched.push(r.id);
+        if (!r.permit) {
+          return {
+            decision: 'DENY', matched, unmatched,
+            capability: null, transformations: {}, approval_required: false,
+            side_effects: null, reason: `forbid rule ${r.id} matched (forbid-wins)`,
+          };
+        }
+        permitRule ??= r;
+      } else unmatched.push(r.id);
+    }
+    if (!permitRule) {
+      return {
+        decision: 'DENY', matched, unmatched,
+        capability: null, transformations: {}, approval_required: false,
+        side_effects: null, reason: 'default-deny: no permit rule matched (I1)',
+      };
+    }
+    const cap = buildCapability(permitRule, req, hash);
+    const needsApproval = permitRule.require_approval === true;
+    let decision: Decision = 'ALLOW';
+    if (needsApproval) decision = 'REQUIRE_APPROVAL';
+    else if (permitRule.transform) decision = 'TRANSFORM';
+    return {
+      decision, matched, unmatched, capability: cap,
+      transformations: permitRule.transform ?? {}, approval_required: needsApproval,
+      side_effects: cap.effects?.type ?? null, reason: `permit rule ${permitRule.id} matched`,
+    };
+  } catch (e) {
+    if ((policy.on_error ?? 'deny') === 'allow') {
+      return {
+        decision: 'ALLOW', matched, unmatched, capability: null, transformations: {},
+        approval_required: false, side_effects: null, reason: `policy engine error fail-open (explicit): ${String(e)}`,
+      };
+    }
+    return {
+      decision: 'DENY', matched, unmatched, capability: null, transformations: {},
+      approval_required: false, side_effects: null, reason: `policy engine error fail-closed (I8): ${String(e)}`,
+    };
+  }
+}
+
+export function validatePolicy(p: PolicyFile): string[] {
+  const errs: string[] = [];
+  if (!p.policy_version) errs.push('policy_version is required');
+  if (!Array.isArray(p.rules) || p.rules.length === 0) errs.push('at least one rule is required');
+  const ids = new Set<string>();
+  for (const r of p.rules) {
+    if (!r.id) errs.push('rule.id is required');
+    if (ids.has(r.id)) errs.push(`duplicate rule id ${r.id}`);
+    ids.add(r.id);
+  }
+  return errs;
+}
+
+/** Linter: unreachable, overly broad, missing default-deny, wildcard abuse. */
+export function lintPolicy(p: PolicyFile): string[] {
+  const findings: string[] = [];
+  if (p.on_error === 'allow') findings.push('HIGH: on_error=allow is fail-open; requires explicit justification');
+  let hasPermit = false;
+  for (const r of p.rules) {
+    if (r.permit) hasPermit = true;
+    if (r.principal === '*' && r.operation === '*' && r.permit) {
+      findings.push(`HIGH: rule ${r.id} is agent=admin style wildcard permit`);
+    }
+    if (!r.permit && r.principal === '*' && r.operation === '*') {
+      findings.push(`INFO: rule ${r.id} is global forbid (ok if intentional)`);
+    }
+  }
+  if (!hasPermit) findings.push('INFO: no permit rules; policy denies everything (ok for lockdown)');
+  // unreachable: identical permit after forbid on same scope
+  const seen = new Set<string>();
+  for (const r of p.rules) {
+    const key = `${r.principal}|${r.operation}|${r.when?.purpose}`;
+    if (seen.has(key)) findings.push(`WARN: rule ${r.id} may be unreachable/shadowed (same scope seen before)`);
+    seen.add(key);
+  }
+  return findings;
+}
+
+export function explain(e: Evaluation, hash: string): string {
+  return [
+    `decision: ${e.decision}`,
+    `policy: ${hash.slice(0, 12)}`,
+    `matched: ${e.matched.join(', ') || '(none)'}`,
+    `unmatched: ${e.unmatched.join(', ') || '(none)'}`,
+    `transformations: ${JSON.stringify(e.transformations)}`,
+    `approval_required: ${e.approval_required}`,
+    `reason: ${e.reason}`,
+  ].join('\n');
+}
+
+export function hashOf(v: unknown): string {
+  return createHash('sha256').update(canonicalize(v), 'utf8').digest('hex');
+}

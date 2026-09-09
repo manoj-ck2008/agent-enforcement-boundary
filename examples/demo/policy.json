@@ -1,0 +1,16 @@
+{
+  "policy_version": "demo-v1",
+  "default_deny": true,
+  "on_error": "deny",
+  "rules": [
+    {
+      "id": "support-search",
+      "permit": true,
+      "principal": "support-agent",
+      "operation": "customer.search",
+      "when": { "purpose": "customer-support", "classification_lte": "INTERNAL" },
+      "transform": { "max_rows": 25, "allowed_fields": ["id", "name", "status"] }
+    },
+    { "id": "deny-ssn-export", "permit": false, "principal": "*", "operation": "customer.export" }
+  ]
+}

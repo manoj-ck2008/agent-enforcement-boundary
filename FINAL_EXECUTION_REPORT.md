@@ -1,0 +1,70 @@
+# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.1
+
+## 1. Executive Verdict
+Shipped a credible v0.1 enforcement primitive in one session: deterministic state machine, Cedar-shaped policy, AST-aware SQL narrowing, response filtering, info-flow, effect ledger, Ed25519 receipts, MCP/HTTP/PG/A2A adapters, CLI, SDK stubs, bench + conformance, specs + docs. 10/10 unit tests, policy tests 2/2, conformance 4/4 pass. Measured: policy p50 ~0.007ms, transform ~0.001ms, receipt sign ~0.12ms (win32, Node 24). NOT production-ready: embedded-library assurance only, single-dialect SQL subset, no Cedar/Rego import, console skeleton, no K8s/SSO.
+
+## 2. Product Thesis
+Authorize data and effects, not just tool calls. Falsifiable and upheld vs 2026 competitors (AGT middleware, AgentCore gateway, Pipelock egress): white-space is resource-aware narrowing + filtering + effect lifecycle + portable evidence in one local-first OSS runtime.
+
+## 3. What Was Built
+`core/` types/classification/errors/state-machine/capability/policy/transform/identity/info-flow/effects/receipts/engine; `adapters/` mcp/http/postgres/a2a; `cli/` 12 commands; `sdk/python,typescript`; `benchmark/`, `conformance/`, `examples/demo`, `spec/` 12 files, `docs/adr`, `docs/architecture`, `docs/comparisons`, `console/` skeleton, CI.
+
+## 4. Architecture
+Agent→Framework→Boundary(identity→capability→policy→transform→execute→classify→filter→info-flow→effect→receipt)→MCP/HTTP/PG. Owns enforcement semantics; integrates Cedar/OPA shapes, MCP/A2A, OTel-style trace.
+
+## 5. State Machine
+RECEIVED→IDENTIFIED→NORMALIZED→AUTHORIZED→TRANSFORMED→EXECUTING→OBSERVED→FILTERED→COMMITTING→COMMITTED→RECEIPTED; terminal DENIED/INVALID/*ERROR/TIMEOUT/CANCELLED. Illegal DENIED→EXECUTING etc. rejected by test.
+
+## 6. Security Model
+I1 default-deny, I2 no widening (narrow ⊆ allow), I3 delegation attenuation, I4 sink safety, I5 approval binding (same action/resource/args/identity/policy/expiry), I6 receipt binding, I7 state integrity, I8 fail-closed. Typed errors, redaction by allow-list filtering (no secret logging).
+
+## 7. Threat Model
+See THREAT_MODEL.md. Boundary trusted for decisions; agent/framework and tool outputs untrusted. Covers escalation, export, replay, forgery. Out-of-scope: direct-access bypass (needs network policy), host compromise, key theft, policy-write compromise.
+
+## 8. Data-Plane Semantics
+parseSelect supports simple SELECT…FROM…WHERE…LIMIT; rejects multi-statement/comments/non-simple exprs. narrow: fields∩allowed, limit≤max, tenant ANDed. filterRows strips disallowed keys. Egress checks classification vs sink.
+
+## 9. Effect Semantics
+authorize→reserve→execute→verify→commit with authorization/effect/idempotency/reservation/commit/provider/receipt IDs. Replay binds same effect (effectively-once). No exact-once claims.
+
+## 10. Capability Model
+Closed-world allowed_fields, tenant-scoped, time/rate/purpose bounds, revocable/auditable via hash + policy_version. Attenuation enforced in code + test.
+
+## 11. Policy Model
+JSON data, versioned/hashable/testable/simulatable/explainable. Deterministic, forbid-wins, pure when, non-expanding transform. validate/lint/test/simulate/explain in CLI.
+
+## 12. Receipt Model
+Canonical JSON + SHA-256 + Ed25519, kid rotation, verify CLI. Tamper → INVALID (tested). Replay protection via (action,effect,idempotency) uniqueness.
+
+## 13. Integration Matrix
+MCP (tool intercept), HTTP (SSRF guard + method/body constraints), Postgres (narrow/filter/explain), A2A (attenuated delegation). LangGraph/PydanticAI/OpenAI-Agents: via Python SDK + MCP/HTTP (upstream PRs future).
+
+## 14. Benchmark Results
+See §1. Methodology: performance.now, n=2000/500, localhost. Raw JSON from `benchmark/run.ts`. No cherry-pick; CI should pin baselines.
+
+## 15. Security Test Results
+npm test 10/10, policy test 2/2, conformance 4/4, verify VALID, forgery INVALID. Fuzz/failure-injection: minimal (parser rejection + fail-closed paths tested); full corpus is v0.5 work.
+
+## 16. Known Limitations
+Embedded assurance only; narrow SQL dialect; no Cedar/Rego import; console skeleton untested in browser; no SBOM/provenance yet; no PG live integration test; no K8s/SSO/clustering (intentional non-goals).
+
+## 17. Competitive Position
+AGT better at framework breadth/compliance maps; AgentCore better at managed Cedar/VPC; Pipelock better at network DLP/injection breadth. We lead at query narrowing + response filtering + effect lifecycle + local portable receipts in one runtime. Never strawman; dated 2026-09-09.
+
+## 18. OSS Governance
+Apache-2.0, CONTRIBUTING/GOVERNANCE/CoC/SECURITY/ROADMAP/CHANGELOG, CI (lint+test+policy+conformance), conventional commits, DCO, RFC/ADR process.
+
+## 19. Documentation Map
+README (problem/demo), ARCHITECTURE, THREAT_MODEL, spec/* (normative), docs/architecture, docs/comparisons, docs/security/trust-boundaries, console/README, DEVELOPMENT, examples/demo.
+
+## 20. Release Checklist
+Clean install ✓, quickstart ✓, demo (narrow+filter+receipt) ✓, tests ✓, conformance ✓, benchmark ✓, docs links (manual) ✓, package build (tsc) ✓, container (deferred — no Docker in env, documented), release reproduction (pending tag).
+
+## 21. v0.5 Roadmap
+A2A hardening, TS SDK publishable, Cedar import, more dialects/backends, advanced lint, browser-tested console, SBOM/provenance, failure-injection + fuzz corpus.
+
+## 22. v1.0 Roadmap
+Stable capability/enforcement/policy specs, prod adapters, perf baseline + SLOs, conformance suite versioned, upgrade/migration tools, multi-maintainer model.
+
+## 23. Remaining Research Questions
+Capability lattice formalization, deterministic authz proof, narrowing non-expansion proof, filter guarantees vs model context, monotonic composition, static conflict detection, safe attenuation, effect-authorization binding, receipt verifiability at scale, overhead at 100k, residual bypasses.

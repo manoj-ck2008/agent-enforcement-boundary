@@ -1,0 +1,4 @@
+[
+  { "case": "support_agent_cannot_export_ssn", "input": { "action_id": "t1", "principal": { "type": "agent", "id": "support-agent", "tenant": "acme" }, "resource": "customer", "operation": "customer.export", "classification": "INTERNAL" }, "expect": { "decision": "DENY" } },
+  { "case": "support_can_search_narrowed", "input": { "action_id": "t2", "principal": { "type": "agent", "id": "support-agent", "tenant": "acme" }, "purpose": "customer-support", "resource": "customer", "operation": "customer.search", "classification": "INTERNAL" }, "expect": { "decision": "TRANSFORM" } }
+]
