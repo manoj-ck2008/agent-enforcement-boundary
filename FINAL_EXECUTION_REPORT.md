@@ -1,4 +1,10 @@
-# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.1
+# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.2 (v0.1 baseline + hardening pass)
+
+## 0. v0.2 Addendum (2026-09-10, autonomous completion Phase A–V partial)
+
+Post-v0.1 audit found 8 must-fix items (U1–U8); all fixed + tested this pass. Deltas: +2 states (`RECOVERY_REQUIRED`, `UNKNOWN`) + invariant table; linter 4→14 checks + `diff/trace-policy`; `simple-select-v1` denylist (UNION/JOIN/subquery/tautology) + dialect doc; egress deny-by-default; UUIDs + 64KB bounds + identity validation; receipt 24h expiry; temporal/purpose attenuation; declassification model; `audit.ts`/`logger.ts`/`policy-provider.ts`; SDKs experimental-real + contract tests; `replay` proof + per-command help + full doctor; corpus 4→16 (L0–L6); bench-v0.2 + gates; Dockerfile/compose; expanded CI; 20+ new docs. Validation: 36/36 tests, 16/16 conformance, 2/2 policy, Python selftest, bench gate PASS (full p99 ~0.49ms win32). Verdict: EVALUATION-READY, NOT RELEASE-READY (console, durable ledger, Cedar import, external audit pending). See RELEASE_READINESS.md, SECURITY_REVIEW.md, BENCHMARK_REPORT.md, CONFORMANCE_REPORT.md, docs/audits/.
+
+--- v0.1 report follows ---
 
 ## 1. Executive Verdict
 Shipped a credible v0.1 enforcement primitive in one session: deterministic state machine, Cedar-shaped policy, AST-aware SQL narrowing, response filtering, info-flow, effect ledger, Ed25519 receipts, MCP/HTTP/PG/A2A adapters, CLI, SDK stubs, bench + conformance, specs + docs. 10/10 unit tests, policy tests 2/2, conformance 4/4 pass. Measured: policy p50 ~0.007ms, transform ~0.001ms, receipt sign ~0.12ms (win32, Node 24). NOT production-ready: embedded-library assurance only, single-dialect SQL subset, no Cedar/Rego import, console skeleton, no K8s/SSO.

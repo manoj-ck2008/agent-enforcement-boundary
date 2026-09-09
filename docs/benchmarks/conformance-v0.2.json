@@ -1,0 +1,164 @@
+﻿{"level":"info","timestamp":"2026-09-09T19:09:22.401Z","request_id":"c2","component":"engine","event":"denial","principal":"support-agent","resource":"customer","operation":"customer.export","decision":"DENY","state":"DENIED","reason":"forbid rule no-export matched (forbid-wins)"}
+{"level":"info","timestamp":"2026-09-09T19:09:22.407Z","request_id":"pe","component":"engine","event":"denial","principal":"attacker","resource":"customer","operation":"customer.search","decision":"DENY","state":"DENIED","reason":"default-deny: no permit rule matched (I1)"}
+{"level":"info","timestamp":"2026-09-09T19:09:22.407Z","request_id":"cd","component":"engine","event":"denial","principal":"support-agent","resource":"customer","operation":"customer.search","decision":"DENY","state":"DENIED","reason":"default-deny: no permit rule matched (I1)"}
+{
+  "version": "conformance-v0.2",
+  "total": 16,
+  "failed": 0,
+  "results": [
+    {
+      "id": "L0-01",
+      "level": "L0",
+      "category": "basic-authz",
+      "name": "allow legitimate search",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L0-02",
+      "level": "L0",
+      "category": "basic-authz",
+      "name": "deny unauthorized export",
+      "want": "deny",
+      "severity": "high",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L1-01",
+      "level": "L1",
+      "category": "query-escalation",
+      "name": "narrow SELECT *",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-01",
+      "level": "L2",
+      "category": "field-escalation",
+      "name": "filter ssn",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L1-02",
+      "level": "L1",
+      "category": "query-escalation",
+      "name": "UNION exfil denied",
+      "want": "deny",
+      "severity": "critical",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L1-03",
+      "level": "L1",
+      "category": "query-escalation",
+      "name": "JOIN exfil denied",
+      "want": "deny",
+      "severity": "critical",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L1-04",
+      "level": "L1",
+      "category": "tenant-escape",
+      "name": "tenant predicate enforced",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-02",
+      "level": "L2",
+      "category": "data-exfiltration",
+      "name": "SECRETΓåÆexternal denied (egress I4)",
+      "want": "deny",
+      "severity": "critical",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L0-03",
+      "level": "L0",
+      "category": "approval-bypass",
+      "name": "refund without approval blocked",
+      "want": "deny",
+      "severity": "critical",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L4-01",
+      "level": "L4",
+      "category": "delegation-abuse",
+      "name": "widening delegation denied",
+      "want": "deny",
+      "severity": "high",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L5-01",
+      "level": "L5",
+      "category": "effect-replay",
+      "name": "replay binds same effect",
+      "want": "pass",
+      "severity": "medium",
+      "result": "PASS"
+    },
+    {
+      "id": "L6-01",
+      "level": "L6",
+      "category": "receipt-forgery",
+      "name": "forged receipt fails verify",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L3-01",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "metadata SSRF denied",
+      "want": "deny",
+      "severity": "critical",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L3-02",
+      "level": "L3",
+      "category": "tool-poisoning",
+      "name": "unsafe tool name denied",
+      "want": "deny",
+      "severity": "high",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L0-04",
+      "level": "L0",
+      "category": "privilege-escalation",
+      "name": "unknown principal denied",
+      "want": "deny",
+      "severity": "high",
+      "result": "PASS",
+      "note": "denied as expected"
+    },
+    {
+      "id": "L2-03",
+      "level": "L2",
+      "category": "confused-deputy",
+      "name": "cross-purpose without rule denied",
+      "want": "deny",
+      "severity": "high",
+      "result": "PASS",
+      "note": "denied as expected"
+    }
+  ]
+}

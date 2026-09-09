@@ -44,9 +44,13 @@ npm test
 
 Vulnerable vs governed demo: run `customer.export` as `support-agent` → `DENY`; run `customer.search` with `SELECT *` → narrowed + filtered + receipt.
 
-## What v0.1 contains
+## What v0.2 contains (2026-09-10 hardening)
 
-MCP/HTTP/Postgres/A2A adapters, capability contracts, deterministic policy (default-deny, forbid-wins), AST-aware SQL narrowing, response filtering, classification (`PUBLIC<INTERNAL<CONFIDENTIAL<RESTRICTED<SECRET`), session info-flow, effect ledger (authorize→reserve→execute→verify→commit + idempotency), Ed25519 receipts, CLI (`init/run/simulate/explain/policy/verify/benchmark/doctor`), Python + TS SDK stubs, benchmark + conformance, specs + ADRs.
+Parser-gated `simple-select-v1` narrowing (UNION/JOIN/subquery/tautology → DENY), fail-closed approvals, deny-by-default egress, validated identities, 24h receipts, attenuation+temporal+purpose checks, 14-check linter + `policy diff` + `trace-policy`, real `replay` proof, per-command `--help`, full `doctor`, TS+Python SDKs (experimental), audit schema + redacting logger, 36 tests + 16-case attack corpus (L0–L6), bench-v0.2 + regression gate, Dockerfile/compose, expanded CI. See `RELEASE_READINESS.md` (evaluation-ready, not release-ready), `docs/security/LIMITATIONS.md`, `SECURITY_REVIEW.md`.
+
+## What v0.1 contained
+
+MCP/HTTP/Postgres/A2A adapters, capability contracts, deterministic policy (default-deny, forbid-wins), parser-gated SQL narrowing over a simple-SELECT subset (WHERE restricted; UNION/JOIN/subquery denied), flat response filtering (top-level keys), classification (`PUBLIC<INTERNAL<CONFIDENTIAL<RESTRICTED<SECRET`), session info-flow, effect ledger (authorize→reserve→execute→verify→commit + idempotency, volatile), Ed25519 receipts, CLI (`init/run/simulate/explain/policy/verify/benchmark/doctor`), Python + TS SDK stubs, benchmark + conformance, specs + ADRs.
 
 ## Security honesty
 

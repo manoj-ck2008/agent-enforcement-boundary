@@ -1,0 +1,11 @@
+services:
+  boundary:
+    build: .
+    command: ["doctor"]
+    volumes:
+      - ./examples:/app/examples:ro
+    environment:
+      BOUNDARY_LOG_LEVEL: info
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
