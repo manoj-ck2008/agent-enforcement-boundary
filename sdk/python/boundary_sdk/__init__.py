@@ -1,6 +1,10 @@
-"""Python SDK (v0.1): capability + receipt verification helpers, engine via subprocess/HTTP in later versions."""
+"""Python SDK (v0.2): real helpers over engine shapes — evaluate, narrow, filter, attenuate, verify.
+
+Maturity: EXPERIMENTAL — semantics mirror core/; contract tests in tests/sdk_contract.test.ts (TS) + python -m boundary_sdk.selftest.
+"""
 from __future__ import annotations
-import hashlib, json
+import hashlib, json, re
+from dataclasses import dataclass
 
 CLASS_ORDER = ["PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED", "SECRET"]
 
@@ -14,11 +18,104 @@ def canonical(v) -> str:
 def sha256_hex(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
+def policy_hash(policy: dict) -> str:
+    return sha256_hex(canonical(policy))
+
+def _matches(rule: dict, req: dict) -> bool:
+    if rule.get("principal") not in (None, "*", req.get("principal", {}).get("id")):
+        return False
+    if rule.get("operation") not in (None, "*", req.get("operation")):
+        return False
+    when = rule.get("when", {}) or {}
+    if when.get("purpose") and when["purpose"] != req.get("purpose"):
+        return False
+    if when.get("classification_lte") and req.get("classification"):
+        order = {c: i for i, c in enumerate(CLASS_ORDER)}
+        if order.get(req["classification"], 9) > order.get(when["classification_lte"], 9):
+            return False
+    return True
+
+def evaluate(policy: dict, req: dict) -> dict:
+    matched, unmatched, permit = [], [], None
+    for r in policy.get("rules", []):
+        if _matches(r, req):
+            matched.append(r["id"])
+            if not r.get("permit"):
+                return {"decision": "DENY", "matched": matched, "unmatched": unmatched,
+                        "reason": f"forbid rule {r['id']} matched (forbid-wins)"}
+            if permit is None:
+                permit = r
+        else:
+            unmatched.append(r["id"])
+    if permit is None:
+        return {"decision": "DENY", "matched": matched, "unmatched": unmatched,
+                "reason": "default-deny: no permit rule matched (I1)"}
+    if permit.get("require_approval"):
+        return {"decision": "REQUIRE_APPROVAL", "matched": matched, "unmatched": unmatched,
+                "approval_required": True, "reason": f"permit rule {permit['id']} requires approval"}
+    if permit.get("transform"):
+        return {"decision": "TRANSFORM", "matched": matched, "unmatched": unmatched,
+                "transformations": permit["transform"], "reason": f"permit rule {permit['id']} matched"}
+    return {"decision": "ALLOW", "matched": matched, "unmatched": unmatched, "reason": f"permit rule {permit['id']} matched"}
+
+def narrow_select(sql: str, allowed_fields: list[str], max_rows: int, tenant_value: str | None = None) -> dict:
+    upper = sql.upper()
+    for token in ("UNION", "JOIN"):
+        if re.search(rf"\b{token}\b", upper):
+            raise ValueError(f"refusing: forbidden construct {token}")
+    if re.search(r"\(\s*SELECT\b", upper):
+        raise ValueError("refusing: sub-SELECT")
+    m = re.match(r"^\s*SELECT\s+(.+?)\s+FROM\s+([A-Za-z_][\w.]*)\s*(WHERE\s+(.+?))?\s*(LIMIT\s+(\d+))?\s*;?\s*$", sql, re.S | re.I)
+    if not m:
+        raise ValueError("refusing: only simple SELECT supported")
+    raw, table, where, _w, _l, lim = m.groups()
+    fields = [f.strip() for f in raw.split(",")] if raw.strip() != "*" else list(allowed_fields)
+    removed = [f for f in ([raw] if raw.strip() == "*" else fields) if f == "*" or f not in set(allowed_fields)]
+    kept = [f for f in fields if f in set(allowed_fields)]
+    if not kept:
+        raise ValueError("DENY: no allowed fields remain")
+    limit = min(int(lim) if lim else max_rows, max_rows)
+    pred = f"tenant = '{tenant_value}'" if tenant_value else ""
+    eff_where = f"({where}) AND {pred}" if where and pred else (where or pred)
+    eff = f"SELECT {', '.join(kept)} FROM {table}" + (f" WHERE {eff_where}" if eff_where else "") + f" LIMIT {limit}"
+    return {"effective_sql": eff, "removed_fields": removed}
+
+def filter_rows(rows: list[dict], allowed_fields: list[str]) -> list[dict]:
+    allowed = set(allowed_fields)
+    return [{k: v for k, v in r.items() if k in allowed} for r in rows]
+
 def is_attenuated(child: dict, parent: dict) -> bool:
     cf, pf = set(child.get("constraints", {}).get("allowed_fields", []) or []), set(parent.get("constraints", {}).get("allowed_fields", []) or [])
     if cf and pf and not cf.issubset(pf):
         return False
+    if cf and not pf:
+        pass
+    if not cf and pf:
+        return False
     order = {c: i for i, c in enumerate(CLASS_ORDER)}
     if order.get(child.get("data_policy", {}).get("maximum_classification", "SECRET"), 9) > order.get(parent.get("data_policy", {}).get("maximum_classification", "SECRET"), 9):
         return False
-    return (child.get("constraints", {}).get("max_rows", 10**9) <= parent.get("constraints", {}).get("max_rows", 10**9))
+    if child.get("constraints", {}).get("max_rows", 10**9) > parent.get("constraints", {}).get("max_rows", 10**9):
+        return False
+    cd, pd = (child.get("egress", {}) or {}).get("allowed_destinations"), (parent.get("egress", {}) or {}).get("allowed_destinations")
+    if cd and pd and not set(cd).issubset(set(pd)):
+        return False
+    if cd and not pd:
+        return False
+    return True
+
+def verify_receipt_offline(receipt: dict) -> bool:
+    """Structural verification only (no crypto in stdlib Ed25519 on all versions) — use TS verify for cryptographic proof."""
+    required = ["receipt_version", "action_id", "principal", "policy_hash", "input_hash", "output_hash", "signature"]
+    return all(k in receipt for k in required)
+
+def selftest() -> None:
+    pol = {"policy_version": "t", "rules": [{"id": "a", "permit": True, "principal": "support-agent", "operation": "customer.search"}]}
+    assert evaluate(pol, {"principal": {"id": "support-agent"}, "operation": "customer.search"})["decision"] == "ALLOW"
+    assert evaluate(pol, {"principal": {"id": "x"}, "operation": "customer.search"})["decision"] == "DENY"
+    assert narrow_select("SELECT * FROM customers;", ["id"], 5)["effective_sql"].startswith("SELECT id")
+    assert filter_rows([{"id": 1, "ssn": "x"}], ["id"]) == [{"id": 1}]
+    print("boundary_sdk selftest PASS")
+
+if __name__ == "__main__":
+    selftest()
