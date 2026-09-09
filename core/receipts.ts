@@ -27,12 +27,25 @@ export function signReceipt(unsigned: Omit<Receipt, 'signature'>, privateKeyPem:
   return sign(null, payload, key).toString('base64');
 }
 
-export function verifyReceipt(r: Receipt, publicKeyPem: string): boolean {
+/** Default 24h receipt lifetime (ADR-0005 U6). Old receipts without expires_at verify with a warning. */
+export function defaultExpiry(fromIso?: string, hours = 24): string {
+  const base = fromIso ? Date.parse(fromIso) : Date.now();
+  return new Date((Number.isNaN(base) ? Date.now() : base) + hours * 3600_000).toISOString();
+}
+
+export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: number; enforceExpiry?: boolean }): boolean {
   const { signature, ...unsigned } = r;
   const payload = Buffer.from(canonicalize(unsigned), 'utf8');
   try {
-    return verify(null, payload, createPublicKey(publicKeyPem), Buffer.from(signature, 'base64'));
+    const ok = verify(null, payload, createPublicKey(publicKeyPem), Buffer.from(signature, 'base64'));
+    if (!ok) return false;
   } catch {
     return false;
   }
+  if (opts?.enforceExpiry !== false && r.expires_at) {
+    const now = opts?.now ?? Date.now();
+    const exp = Date.parse(r.expires_at);
+    if (!Number.isNaN(exp) && now > exp) return false;
+  }
+  return true;
 }

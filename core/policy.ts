@@ -106,23 +106,61 @@ export function validatePolicy(p: PolicyFile): string[] {
 export function lintPolicy(p: PolicyFile): string[] {
   const findings: string[] = [];
   if (p.on_error === 'allow') findings.push('HIGH: on_error=allow is fail-open; requires explicit justification');
+  if (p.default_deny === false) findings.push('HIGH: default_deny=false weakens I1; requires explicit justification');
   let hasPermit = false;
+  let hasForbid = false;
   for (const r of p.rules) {
     if (r.permit) hasPermit = true;
+    else hasForbid = true;
     if (r.principal === '*' && r.operation === '*' && r.permit) {
       findings.push(`HIGH: rule ${r.id} is agent=admin style wildcard permit`);
+    }
+    if (r.permit && r.operation === '*' && !r.when?.purpose) {
+      findings.push(`HIGH: rule ${r.id} permits all operations without purpose binding (unbounded scope)`);
+    }
+    if (r.permit && r.transform?.allowed_fields?.includes('*')) {
+      findings.push(`HIGH: rule ${r.id} allows field wildcard '*' (privilege widening)`);
+    }
+    if (r.permit && (!r.transform?.allowed_fields || r.transform.allowed_fields.length === 0)) {
+      findings.push(`WARN: rule ${r.id} permits without allowed_fields (unbounded projection; data monotonicity at risk)`);
+    }
+    if (r.permit && (r.transform?.max_rows ?? Infinity) > 1000) {
+      findings.push(`WARN: rule ${r.id} allows max_rows > 1000 (egress amplification risk)`);
+    }
+    if (r.permit && r.when?.classification_lte === 'SECRET' && !r.require_approval) {
+      findings.push(`WARN: rule ${r.id} exposes SECRET without approval (sink-constraint review required)`);
     }
     if (!r.permit && r.principal === '*' && r.operation === '*') {
       findings.push(`INFO: rule ${r.id} is global forbid (ok if intentional)`);
     }
+    if (r.require_approval && !r.permit) {
+      findings.push(`WARN: rule ${r.id} sets require_approval on a forbid rule (impossible condition / dead approval)`);
+    }
+    if (r.transform && !r.permit) {
+      findings.push(`INFO: rule ${r.id} declares transform on forbid (shadowed transform; check ordering)`);
+    }
   }
   if (!hasPermit) findings.push('INFO: no permit rules; policy denies everything (ok for lockdown)');
-  // unreachable: identical permit after forbid on same scope
+  if (!hasForbid) findings.push('INFO: no forbid rules; consider explicit deny canaries (e.g. customer.export) for regression');
+  // unreachable/shadowed: identical scope seen before
   const seen = new Set<string>();
   for (const r of p.rules) {
-    const key = `${r.principal}|${r.operation}|${r.when?.purpose}`;
+    const key = `${r.principal}|${r.operation}|${r.when?.purpose}|${r.permit}`;
     if (seen.has(key)) findings.push(`WARN: rule ${r.id} may be unreachable/shadowed (same scope seen before)`);
     seen.add(key);
+  }
+  // conflicting: same principal+operation both permit and forbid (forbid-wins, but flag for review)
+  const scopes = new Map<string, { permit: string[]; forbid: string[] }>();
+  for (const r of p.rules) {
+    const key = `${r.principal}|${r.operation}`;
+    const e = scopes.get(key) ?? { permit: [], forbid: [] };
+    (r.permit ? e.permit : e.forbid).push(r.id);
+    scopes.set(key, e);
+  }
+  for (const [scope, e] of scopes) {
+    if (e.permit.length && e.forbid.length) {
+      findings.push(`WARN: conflicting rules on ${scope}: permit[${e.permit.join(',')}] vs forbid[${e.forbid.join(',')}] (forbid-wins; verify intent)`);
+    }
   }
   return findings;
 }
@@ -137,6 +175,27 @@ export function explain(e: Evaluation, hash: string): string {
     `approval_required: ${e.approval_required}`,
     `reason: ${e.reason}`,
   ].join('\n');
+}
+
+/** Deterministic policy trace: rule-by-rule evaluation for `trace-policy`. */
+export function tracePolicy(policy: PolicyFile, req: AgentRequest): { rule: string; matched: boolean; effect: string }[] {
+  return policy.rules.map((r) => {
+    const matched = ruleMatches(r, req);
+    return { rule: r.id, matched, effect: r.permit ? (r.require_approval ? 'REQUIRE_APPROVAL' : 'PERMIT') : 'FORBID' };
+  });
+}
+
+/** Policy diff: added/removed/changed rules by id (for `policy diff`). */
+export function diffPolicies(a: PolicyFile, b: PolicyFile): { added: string[]; removed: string[]; changed: string[] } {
+  const am = new Map(a.rules.map((r) => [r.id, r]));
+  const bm = new Map(b.rules.map((r) => [r.id, r]));
+  const added = [...bm.keys()].filter((k) => !am.has(k));
+  const removed = [...am.keys()].filter((k) => !bm.has(k));
+  const changed = [...am.keys()].filter((k) => {
+    if (!bm.has(k)) return false;
+    return canonicalize(am.get(k)) !== canonicalize(bm.get(k));
+  });
+  return { added, removed, changed };
 }
 
 export function hashOf(v: unknown): string {

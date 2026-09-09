@@ -7,18 +7,26 @@ const LEGAL: Record<string, ActionState[]> = {
   NORMALIZED: ['AUTHORIZED', 'DENIED'],
   AUTHORIZED: ['TRANSFORMED'],
   TRANSFORMED: ['EXECUTING', 'TRANSFORMATION_ERROR'],
-  EXECUTING: ['OBSERVED', 'EXECUTION_ERROR', 'TIMEOUT'],
-  OBSERVED: ['FILTERED', 'RESPONSE_POLICY_ERROR'],
+  EXECUTING: ['OBSERVED', 'EXECUTION_ERROR', 'TIMEOUT', 'UNKNOWN'],
+  OBSERVED: ['FILTERED', 'RESPONSE_POLICY_ERROR', 'UNKNOWN'],
   FILTERED: ['COMMITTING', 'EFFECT_COMMIT_ERROR'],
-  COMMITTING: ['COMMITTED', 'EFFECT_COMMIT_ERROR'],
+  COMMITTING: ['COMMITTED', 'EFFECT_COMMIT_ERROR', 'RECOVERY_REQUIRED'],
   COMMITTED: ['RECEIPTED', 'RECEIPT_ERROR'],
 };
 
 export const TERMINAL = new Set<ActionState>([
   'RECEIPTED', 'DENIED', 'INVALID', 'POLICY_ERROR', 'TRANSFORMATION_ERROR',
   'EXECUTION_ERROR', 'RESPONSE_POLICY_ERROR', 'EFFECT_COMMIT_ERROR',
-  'RECEIPT_ERROR', 'TIMEOUT', 'CANCELLED',
+  'RECEIPT_ERROR', 'TIMEOUT', 'CANCELLED', 'RECOVERY_REQUIRED', 'UNKNOWN',
 ]);
+
+/**
+ * Persistence classification (ADR-0005):
+ * - volatile: trace[], FlowSession taint (reconstructable from request + backend rows)
+ * - durable: EffectLedger records (MUST survive worker restart for idempotency; v0.2 in-memory = VOLATILE, documented limitation)
+ * - reconstructable: effective_sql, filtered rows (re-derivable from policy + capability + input)
+ * - cryptographically authoritative: signed Receipt (verifiable offline via public key; expiry bounds replay window)
+ */
 
 export function assertTransition(from: ActionState, to: ActionState): void {
   if (TERMINAL.has(from)) throw Errors.state(`terminal state ${from} MUST NOT transition to ${to}`);

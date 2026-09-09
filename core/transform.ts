@@ -9,15 +9,43 @@ export interface ParsedSelect {
 }
 
 export function parseSelect(sql: string): ParsedSelect {
+  if (sql.length > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
   const m = /^\s*SELECT\s+(.+?)\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_\.]*)\s*(WHERE\s+(.+?))?\s*(LIMIT\s+(\d+))?\s*;?\s*$/is.exec(sql);
   if (!m) throw Errors.transform(`refusing to transform unparseable SQL (only simple SELECT supported): ${sql.slice(0, 120)}`);
   const rawFields = m[1].trim();
   if (/;|--|\/\*/.test(sql.replace(m[0], '')) || /;/.test(rawFields)) {
     throw Errors.transform('refusing: multiple statements or comments');
   }
+  // U2: WHERE is restricted passthrough — reject exfiltration/smuggling constructs.
+  // Tenant AND does NOT neutralize UNION/JOIN/subquery exfil, so DENY them outright.
+  const upper = sql.toUpperCase();
+  const forbidden: [RegExp, string][] = [
+    [/\bUNION\b/i, 'UNION'],
+    [/\bJOIN\b/i, 'JOIN'],
+    [/\(\s*SELECT\b/i, 'sub-SELECT'],
+    [/\bINTO\s+(OUTFILE|DUMPFILE)\b/i, 'INTO OUTFILE'],
+    [/\bLOAD_FILE\s*\(/i, 'LOAD_FILE()'],
+    [/--/, 'inline comment --'],
+    [/\/\*/, 'block comment'],
+    [/\bpg_sleep\s*\(/i, 'pg_sleep()'],
+    [/\bCOPY\s+(TO|FROM)\b/i, 'COPY TO/FROM'],
+    [/\bEXEC(UTE)?\b/i, 'EXEC'],
+  ];
+  for (const [re, label] of forbidden) {
+    if (re.test(sql) || re.test(upper)) throw Errors.transform(`refusing: forbidden construct ${label} (fail-closed, I2)`);
+  }
+  const where = m[4]?.trim() ?? '';
+  // Reject stacked predicates that attempt tautology bypass of tenant isolation auditability.
+  // (Tenant AND still applies, but tautologies indicate attack intent → deny for forensic clarity.)
+  if (/\bOR\b\s+['\d]?\s*=?\s*['\d]?1['\d]?\s*=\s*['\d]?1/i.test(` ${where} `)) {
+    throw Errors.transform('refusing: OR 1=1 tautology in WHERE (fail-closed)');
+  }
   const fields = rawFields === '*' ? '*' : rawFields.split(',').map((f) => f.trim()).filter(Boolean);
   if (fields !== '*' && fields.some((f) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(f))) {
     throw Errors.transform(`refusing: non-simple field expression (possible injection): ${rawFields}`);
+  }
+  if (m[2].includes('.') && m[2].split('.').some((p) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(p))) {
+    throw Errors.transform(`refusing: unsafe table reference: ${m[2]}`);
   }
   return { fields, table: m[2], where: m[4]?.trim(), limit: m[6] ? Number(m[6]) : undefined };
 }

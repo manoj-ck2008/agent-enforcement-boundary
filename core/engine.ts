@@ -7,8 +7,9 @@ import { narrowSelect, filterRows } from './transform.js';
 import { sinkAllowed } from './classification.js';
 import { FlowSession } from './info-flow.js';
 import { EffectLedger } from './effects.js';
-import { hashValue, signReceipt } from './receipts.js';
+import { hashValue, signReceipt, defaultExpiry } from './receipts.js';
 import { Errors } from './errors.js';
+import { logger } from './logger.js';
 
 export interface EngineOpts {
   policy: PolicyFile;
@@ -57,12 +58,18 @@ export class BoundaryEngine {
     if (!normalized.operation || !normalized.resource) { go('INVALID'); throw Errors.policy('operation and resource are required'); }
     go('NORMALIZED');
 
-    // AUTHORIZED
+    // AUTHORIZED — U1 fail-closed: only ALLOW/TRANSFORM proceed. REQUIRE_APPROVAL /
+    // REQUIRE_STEP_UP MUST NOT execute without an explicit approval token path (future).
     const evalr = evaluate(this.opts.policy, normalized);
     const hash = policyHash(this.opts.policy);
     if (evalr.decision === 'DENY') {
       go('DENIED');
+      logger.info({ requestId: req.action_id, component: 'engine', event: 'denial', principal: id.agent, resource: normalized.resource, operation: normalized.operation, decision: 'DENY', state: s, reason: evalr.reason });
       throw Errors.auth(`DENY: ${evalr.reason}`);
+    }
+    if (evalr.decision === 'REQUIRE_APPROVAL' || evalr.decision === 'REQUIRE_STEP_UP') {
+      go('DENIED');
+      throw Errors.auth(`${evalr.decision}: approval required for ${normalized.operation} (no approval token presented; fail-closed I5)`);
     }
     go('AUTHORIZED');
 
@@ -95,13 +102,22 @@ export class BoundaryEngine {
     session.ingest(normalized.classification, normalized.resource);
     go('OBSERVED');
 
-    // FILTERED (response filtering + egress check)
+    // FILTERED (response filtering + egress check) — U3 deny-by-default:
+    // data above sink cap MUST NOT cross, even when capability egress allowlist is undefined.
     const allowed = evalr.capability?.constraints?.allowed_fields ?? [];
     const { filtered, removed: removedResp } = filterRows(backendRows, allowed);
     const sinkMax = this.opts.sinkMax ?? 'INTERNAL';
-    if (!sinkAllowed(session.current(), sinkMax) && normalized.destination && !(evalr.capability?.egress?.allowed_destinations ?? []).includes(normalized.destination)) {
+    const dataLabel = session.current();
+    const dest = normalized.destination;
+    const destPermitted = dest ? (evalr.capability?.egress?.allowed_destinations ?? []).includes(dest) : true;
+    if (!sinkAllowed(dataLabel, sinkMax) && !destPermitted) {
       go('RESPONSE_POLICY_ERROR');
-      throw Errors.dataPolicy(`egress denied: ${session.current()} data to ${normalized.destination} (sink cap ${sinkMax})`);
+      throw Errors.dataPolicy(`egress denied: ${dataLabel} data to ${dest ?? '(no destination)'} (sink cap ${sinkMax})`);
+    }
+    if (!sinkAllowed(dataLabel, sinkMax) && sinkMax !== dataLabel && !dest) {
+      // No destination permit can cure over-classified data without explicit egress grant.
+      go('RESPONSE_POLICY_ERROR');
+      throw Errors.dataPolicy(`egress denied: ${dataLabel} exceeds sink cap ${sinkMax} (I4)`);
     }
     void removedResp;
     go('FILTERED');
@@ -128,6 +144,7 @@ export class BoundaryEngine {
     }
 
     // RECEIPTED
+    const nowIso = new Date().toISOString();
     const unsigned = {
       receipt_version: '1' as const,
       action_id: req.action_id,
@@ -141,7 +158,8 @@ export class BoundaryEngine {
       output_hash: hashValue(filtered),
       decision: evalr.decision,
       effect_status: effectStatus,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
+      expires_at: defaultExpiry(nowIso, 24),
       runtime_identity: this.opts.runtimeIdentity ?? 'boundary-local-v0.1',
       kid: this.opts.kid ?? 'v0.1-local',
     };

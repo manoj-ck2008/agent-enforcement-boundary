@@ -6,7 +6,8 @@ export type ActionState =
   | 'RECEIVED' | 'IDENTIFIED' | 'NORMALIZED' | 'AUTHORIZED' | 'TRANSFORMED'
   | 'EXECUTING' | 'OBSERVED' | 'FILTERED' | 'COMMITTING' | 'COMMITTED' | 'RECEIPTED'
   | 'DENIED' | 'INVALID' | 'POLICY_ERROR' | 'TRANSFORMATION_ERROR' | 'EXECUTION_ERROR'
-  | 'RESPONSE_POLICY_ERROR' | 'EFFECT_COMMIT_ERROR' | 'RECEIPT_ERROR' | 'TIMEOUT' | 'CANCELLED';
+  | 'RESPONSE_POLICY_ERROR' | 'EFFECT_COMMIT_ERROR' | 'RECEIPT_ERROR' | 'TIMEOUT' | 'CANCELLED'
+  | 'RECOVERY_REQUIRED' | 'UNKNOWN';
 
 export interface Principal {
   type: 'agent' | 'human' | 'service' | 'tool';
@@ -90,7 +91,29 @@ export interface Receipt {
   decision: Decision;
   effect_status: string;
   timestamp: string;
+  expires_at?: string;
   runtime_identity: string;
   kid?: string;
   signature: string;
+}
+
+export type AuditEventType =
+  | 'authorization' | 'denial' | 'transformation' | 'data-filter'
+  | 'effect' | 'approval' | 'delegation' | 'policy-change'
+  | 'receipt' | 'security-violation';
+
+export interface AuditEvent {
+  event: AuditEventType;
+  timestamp: string;
+  request_id: string;
+  trace_id?: string;
+  component: string;
+  principal?: string;
+  capability?: string;
+  resource?: string;
+  operation?: string;
+  policy_version?: string;
+  decision?: string;
+  state?: ActionState;
+  detail?: Record<string, unknown>;
 }
