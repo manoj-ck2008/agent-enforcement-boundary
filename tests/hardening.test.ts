@@ -126,7 +126,7 @@ describe('capability temporal + attenuation', () => {
   it('expired parent cannot delegate', () => {
     const parent = { capability_version: '1' as const, id: 'p', principal: { type: 'agent', id: 'a' }, resource: { type: 'c' }, operation: { type: 'q' }, constraints: { allowed_fields: ['id'], max_rows: 5 }, data_policy: { maximum_classification: 'INTERNAL' as const }, effects: { type: 'READ' as const }, temporal: { not_after: new Date(Date.now() - 1000).toISOString() } };
     assert.equal(isTemporallyValid(parent), false);
-    assert.throws(() => delegate(parent, { ...parent, id: 'c' }));
+    assert.throws(() => delegate(parent, { ...parent, id: 'c' }, { parentTenant: 'acme', childTenant: 'acme' }));
   });
   it('purpose widening denied', () => {
     const parent = { capability_version: '1' as const, id: 'p', principal: { type: 'agent', id: 'a' }, resource: { type: 'c' }, operation: { type: 'q' }, purpose: { id: 'support' }, effects: { type: 'READ' as const } };

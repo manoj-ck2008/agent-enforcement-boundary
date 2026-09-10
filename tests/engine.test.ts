@@ -70,11 +70,18 @@ describe('invariants', () => {
       resource: 'customer', operation: 'customer.search', policy_hash: 'h', input_hash: hashValue({ x: 1 }),
       effective_request_hash: hashValue({ y: 2 }), output_hash: hashValue([]),
       decision: 'ALLOW' as const, effect_status: 'READ_COMMITTED', timestamp: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 3600_000).toISOString(),
       runtime_identity: 't', kid: 'v0.1-local',
     };
     const sig = signReceipt(unsigned, kp.privateKey);
     assert.equal(verifyReceipt({ ...unsigned, signature: sig }, kp.publicKey), true);
     assert.equal(verifyReceipt({ ...unsigned, output_hash: hashValue([{ evil: 1 }]), signature: sig }, kp.publicKey), false);
+    // strict-by-default: a legacy payload signed WITHOUT expiry verifies only on explicit opt-in
+    const { expires_at: _dropped, ...legacyFields } = unsigned;
+    void _dropped;
+    const legacySig = signReceipt(legacyFields, kp.privateKey);
+    assert.equal(verifyReceipt({ ...legacyFields, signature: legacySig }, kp.publicKey), false);
+    assert.equal(verifyReceipt({ ...legacyFields, signature: legacySig }, kp.publicKey, { allowMissingExpiry: true }), true);
   });
 
   it('end-to-end: dangerous email-everything is denied or narrowed', () => {
