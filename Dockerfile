@@ -1,7 +1,7 @@
 FROM node:24-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev 2>/dev/null || npm install --omit=dev
+RUN npm ci --omit=dev
 COPY dist ./dist
 COPY examples ./examples
 RUN adduser -D boundary && chown -R boundary /app

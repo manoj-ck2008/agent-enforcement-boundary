@@ -21,7 +21,7 @@ Method: independent re-read of engine/policy/transform/adapters/receipts as atta
 
 ## Verification
 
-- `npm test` 36/36; conformance 16/16; policy test 2/2; Python selftest PASS; benchmark gate (policy/transform p99 <1ms, full <5ms) PASS on win32/Node24.
+- `npm test` 76/76; conformance 19/19 (error-code asserted); policy test 2/2; Python selftest PASS; benchmark gate (policy/transform p99 <1ms, full <5ms) PASS on win32/Node24.
 - Forgery/tamper/replay/SSRF/delegation-widening/tenant-escape all denied in corpus.
 - No secrets in repo (`git diff --check` + manual keys-file review; `.boundary-keys.json` is gitignored local dev key).
 

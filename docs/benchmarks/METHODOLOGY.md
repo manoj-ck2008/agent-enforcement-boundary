@@ -1,4 +1,4 @@
-# Benchmark Methodology (bench-v0.2)
+# Benchmark Methodology (bench-v0.3)
 
 - Runner: `node ./dist/benchmark/run.js [--json]`; `performance.now()`, 100 warmup iterations, n=2000 (policy/transform/filter), n=500 (receipt/full), 50× concurrency smoke.
 - Dims: policy-only, transform-only, filter-only, receipt-sign, full-request (policy+narrow+filter+receipt), concurrency 50×, RSS/heap.

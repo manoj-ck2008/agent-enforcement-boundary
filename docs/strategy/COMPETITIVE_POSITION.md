@@ -11,7 +11,7 @@ Scope: Microsoft Agent Governance Toolkit (framework middleware + compliance map
 
 ## Where we are uniquely strong (tested)
 
-Parser-gated narrowing + tenant AND + response filtering + fail-closed approvals + attenuation + Ed25519 receipts + 16-case attack corpus + reproducible bench — in one deterministic TS runtime with CLI parity.
+Parser-gated narrowing + tenant AND + response filtering + fail-closed approvals + attenuation + Ed25519 receipts + 19-case attack corpus + reproducible bench — in one deterministic TS runtime with CLI parity.
 
 ## Where we are weaker (honest)
 

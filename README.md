@@ -46,7 +46,7 @@ Vulnerable vs governed demo: run `customer.export` as `support-agent` → `DENY`
 
 ## What v0.2 contains (2026-09-10 hardening)
 
-Parser-gated `simple-select-v1` narrowing (UNION/JOIN/subquery/tautology → DENY), fail-closed approvals, deny-by-default egress, validated identities, 24h receipts, attenuation+temporal+purpose checks, 14-check linter + `policy diff` + `trace-policy`, real `replay` proof, per-command `--help`, full `doctor`, TS+Python SDKs (experimental), audit schema + redacting logger, 36 tests + 16-case attack corpus (L0–L6), bench-v0.2 + regression gate, Dockerfile/compose, expanded CI. See `RELEASE_READINESS.md` (evaluation-ready, not release-ready), `docs/security/LIMITATIONS.md`, `SECURITY_REVIEW.md`.
+Parser-gated `simple-select-v1` narrowing (UNION/JOIN/subquery/tautology → DENY), fail-closed approvals, deny-by-default egress, validated identities, 24h receipts, attenuation+temporal+purpose checks, 14-check linter + `policy diff` + `trace-policy`, real `replay` proof, per-command `--help`, full `doctor`, TS+Python SDKs (experimental), audit schema + redacting logger, 76 tests + 19-case attack corpus (L0–L6), bench-v0.3 + regression gate, Dockerfile/compose, expanded CI. See `RELEASE_READINESS.md` (evaluation-ready, not release-ready), `docs/security/LIMITATIONS.md`, `SECURITY_REVIEW.md`.
 
 ## What v0.1 contained
 

@@ -2,6 +2,8 @@
 
 > Status scale: NOT STARTED · DESIGNED · IMPLEMENTING · IMPLEMENTED · HARDENING · VALIDATED · RELEASE READY. Updated 2026-09-10 (post-v0.1 audit).
 
+> v0.4 CORRECTION (2026-09-10): rows below still describe v0.1 except State persistence / Response filtering / Effect lifecycle / Ops (updated v0.3). True v0.3 state: tests 50/50, corpus 19/19 (L0–L6), bench-v0.3 (7 dims + CI p99 gates), linter 14 checks, `policy diff`/`trace-policy`/real `replay`/per-command help/full `doctor`, TS+Python SDKs experimental-real + contract tests, `core/audit.ts`+`logger.ts` (schema present, emission unwired), Dockerfile/compose present, snapshot-assisted ledger. See `DEEP_DIVE_AUDIT_V04.md` for the verified delta. Full row refresh scheduled in V04-16.
+
 | Subsystem | Status | Impl % | Tests | Security review | Benchmark | Docs | UI | Known gaps | Blocking issues | Acceptance criteria |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Core engine pipeline | IMPLEMENTED | 80 | 10 unit + e2e pass | partial (U1,U3 open) | micro only | ARCH + specs thin | n/a | approval binding, egress order | U1,U3 | deterministic + typed + transition-safe + failure-tested |
@@ -53,4 +55,4 @@
 | Governance | IMPLEMENTED | 80 | — | — | — | LICENSE/CONTRIB/GOV/CoC/SECURITY | n/a | consistency check; DCO/CLA; templates (bug/feature/security/RFC/bench/integration) | templates | transparent process |
 | Ops (deploy/migrate/config/health) | IMPLEMENTING | 45 | config validation tests + doctor config check | config boot fails closed | — | QUICKSTART + SUPPLY_CHAIN | n/a | migration tooling; drift detection; env separation | none blocking | fail-early validation with field/problem/expected/correction |
 
-**Release gate (Phase 152/156)**: blocking=U1–U8 + §151 DoD checkboxes; warnings only if documented/non-blocking/understood. Current verdict: **NOT RELEASE READY** — v0.1 baseline valid, v0.2 hardening in progress (this pass fixes U1–U4 + state/policy/transform/observability/attack-corpus seeds).
+**Release gate (Phase 152/156)**: blocking=U1–U8 + §151 DoD checkboxes; warnings only if documented/non-blocking/understood. v0.1 verdict was NOT RELEASE READY. v0.4 re-gate: P0 findings F01–F31 in `DEEP_DIVE_AUDIT_V04.md`; verdict after P0 in `RELEASE_READINESS.md`.

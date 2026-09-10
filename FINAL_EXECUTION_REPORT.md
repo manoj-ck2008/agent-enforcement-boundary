@@ -1,4 +1,8 @@
-# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.3 (v0.1 baseline + hardening + depth/durability)
+# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.4 (audit → plan → P0 prod tranche)
+
+## 0c. v0.4 Addendum (2026-09-10, master-grade pass)
+
+Deep-dive audit (3 agents + full spot-verification): 5 Critical + 14 High confirmed, 2 downgraded, 1 rejected — all P0 fixed + tested. Delivered: `DEEP_DIVE_AUDIT_V04.md`, `SPEC_LIST.md`, `CANONICAL.md` (I1–I8 + replay corollary), `IMPLEMENTATION_PLAN.md` (P0–P3), `PLAN_JUDGEMENT_QA.md`, 6 stub specs → normative, staleness sweep, full Apache-2.0 LICENSE. Code: attenuation closure, SSRF literals, row-label trust, null-cap DENY, explicit egress + effects, tautology generalization, CANCELLED/INVALID integrity, strict receipts, adapter bounds, CLI honesty, SDK surface, error-code corpus, per-transition audit, stderr logs. Validation: 76/76 tests, 19/19 conformance, policy 2/2, Python selftest, bench gate PASS, `--json` parseable. Verdict unchanged in kind, stronger in evidence: EVALUATION-READY, NOT RELEASE-READY (P1–P3 tracked).
 
 ## 0b. v0.3 Addendum (2026-09-10, autonomous continuation)
 

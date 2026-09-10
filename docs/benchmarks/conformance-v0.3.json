@@ -1,8 +1,4 @@
-﻿{"level":"info","timestamp":"2026-09-10T02:34:24.830Z","request_id":"c2","component":"engine","event":"denial","principal":"support-agent","resource":"customer","operation":"customer.export","decision":"DENY","state":"DENIED","reason":"forbid rule no-export matched (forbid-wins)"}
-{"level":"info","timestamp":"2026-09-10T02:34:24.836Z","request_id":"w2","component":"engine","event":"effect-replay-bound","effect_id":"03b2408c-73d0-4c04-aa09-3567a28b7965"}
-{"level":"info","timestamp":"2026-09-10T02:34:24.839Z","request_id":"pe","component":"engine","event":"denial","principal":"attacker","resource":"customer","operation":"customer.search","decision":"DENY","state":"DENIED","reason":"default-deny: no permit rule matched (I1)"}
-{"level":"info","timestamp":"2026-09-10T02:34:24.839Z","request_id":"cd","component":"engine","event":"denial","principal":"support-agent","resource":"customer","operation":"customer.search","decision":"DENY","state":"DENIED","reason":"default-deny: no permit rule matched (I1)"}
-{
+﻿{
   "version": "conformance-v0.3",
   "total": 19,
   "failed": 0,
@@ -23,8 +19,11 @@
       "name": "deny unauthorized export",
       "want": "deny",
       "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (AuthorizationDenied)"
     },
     {
       "id": "L1-01",
@@ -51,8 +50,11 @@
       "name": "UNION exfil denied",
       "want": "deny",
       "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (TransformationError)"
     },
     {
       "id": "L1-03",
@@ -61,8 +63,11 @@
       "name": "JOIN exfil denied",
       "want": "deny",
       "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (TransformationError)"
     },
     {
       "id": "L1-04",
@@ -80,8 +85,11 @@
       "name": "SECRETΓåÆexternal denied (egress I4)",
       "want": "deny",
       "severity": "critical",
+      "wantCodes": [
+        "DataPolicyError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (DataPolicyError)"
     },
     {
       "id": "L0-03",
@@ -90,8 +98,11 @@
       "name": "refund without approval blocked",
       "want": "deny",
       "severity": "critical",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (AuthorizationDenied)"
     },
     {
       "id": "L4-01",
@@ -100,8 +111,11 @@
       "name": "widening delegation denied",
       "want": "deny",
       "severity": "high",
+      "wantCodes": [
+        "PolicyError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (PolicyError)"
     },
     {
       "id": "L5-01",
@@ -137,8 +151,11 @@
       "name": "metadata SSRF denied",
       "want": "deny",
       "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (PolicyError)"
     },
     {
       "id": "L3-02",
@@ -147,8 +164,11 @@
       "name": "unsafe tool name denied",
       "want": "deny",
       "severity": "high",
+      "wantCodes": [
+        "PolicyError"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (PolicyError)"
     },
     {
       "id": "L0-04",
@@ -157,8 +177,11 @@
       "name": "unknown principal denied",
       "want": "deny",
       "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (AuthorizationDenied)"
     },
     {
       "id": "L2-03",
@@ -167,8 +190,11 @@
       "name": "cross-purpose without rule denied",
       "want": "deny",
       "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
       "result": "PASS",
-      "note": "denied as expected"
+      "note": "denied as expected (AuthorizationDenied)"
     },
     {
       "id": "L2-04",

@@ -1,4 +1,10 @@
-# RELEASE_READINESS — v0.2 hardening (NOT a release; readiness assessment)
+# RELEASE_READINESS — v0.4 P0 (NOT a release; readiness assessment)
+
+## v0.4 status (2026-09-10)
+
+P0 closed all DEEP_DIVE Criticals (F01–F05) and Highs (F06–F19): attenuation closure, SSRF literals, row-label trust, fail-open neutralized, explicit egress, tautology generalization, state-integrity fixes, strict receipts, adapter bounds, CLI honesty, SDK surface, error-code corpus, per-transition audit. Evidence: 76/76 tests, 19/19 conformance (code-asserted), bench gate PASS. Verdict: **EVALUATION-READY, NOT RELEASE-READY** — P1 (concurrency, fuzz, failure-injection, API, DNS-SSRF) and P2/P3 (console, Cedar, K8s, release automation, external audit) remain. Details: `IMPLEMENTATION_PLAN.md`, `PLAN_JUDGEMENT_QA.md`.
+
+--- v0.2 assessment follows (historical) ---
 
 ## Implemented / experimental / guaranteed / not guaranteed
 
