@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { ActionState, AgentRequest, Classification, PolicyFile, Receipt } from './types.js';
 import { assertTransition } from './state-machine.js';
 import { evaluate, policyHash, hashOf } from './policy.js';
@@ -6,7 +7,7 @@ import { resolveIdentity } from './identity.js';
 import { narrowSelect, filterRows } from './transform.js';
 import { sinkAllowed } from './classification.js';
 import { FlowSession } from './info-flow.js';
-import { EffectLedger } from './effects.js';
+import { EffectLedger, loadLedgerFromFile, saveLedgerToFile } from './effects.js';
 import { hashValue, signReceipt, defaultExpiry } from './receipts.js';
 import { Errors } from './errors.js';
 import { logger } from './logger.js';
@@ -18,6 +19,8 @@ export interface EngineOpts {
   kid?: string;
   runtimeIdentity?: string;
   sinkMax?: Classification;
+  /** Opt-in atomic snapshot of effect bindings (restart recovery; see effects.ts). */
+  effectSnapshotPath?: string;
 }
 
 export interface EngineResult {
@@ -36,8 +39,31 @@ export interface EngineResult {
  * READ effects skip external commit but still traverse states for audit uniformity.
  */
 export class BoundaryEngine {
-  private ledger = new EffectLedger();
-  constructor(private opts: EngineOpts) {}
+  private ledger: EffectLedger;
+  constructor(private opts: EngineOpts) {
+    if (opts.effectSnapshotPath && existsSync(opts.effectSnapshotPath)) {
+      // Corrupt bindings fail CLOSED at boot — never silently start empty.
+      this.ledger = loadLedgerFromFile(opts.effectSnapshotPath);
+    } else {
+      this.ledger = new EffectLedger();
+    }
+  }
+
+  /** Operator introspection: outstanding (non-COMMITTED) bindings. */
+  effectsPending(): number {
+    return this.ledger.listUncommitted().length;
+  }
+
+  private snapshotEffects(requestId: string): void {
+    if (!this.opts.effectSnapshotPath) return;
+    try {
+      saveLedgerToFile(this.ledger, this.opts.effectSnapshotPath);
+    } catch (e) {
+      // Post-commit: the provider call already happened, so failing the request
+      // would lie. Log loudly; operator reconciles via receipts before restart.
+      logger.error({ requestId, component: 'engine', event: 'effect-snapshot-failed', error: (e as Error).message });
+    }
+  }
 
   private step(trace: { from: ActionState; to: ActionState }[], from: ActionState, to: ActionState): void {
     assertTransition(from, to);
@@ -129,12 +155,26 @@ export class BoundaryEngine {
     if (isWrite) {
       go('COMMITTING');
       const rec = this.ledger.authorize(req.idempotency_key ?? `${req.action_id}`);
-      this.ledger.reserve(rec);
-      this.ledger.executed(rec, `backend:${req.operation}`);
-      this.ledger.verify(rec, true);
-      this.ledger.commit(rec);
-      effectStatus = 'COMMITTED';
-      s = 'COMMITTED';
+      if (rec.stage === 'COMMITTED') {
+        // Idempotent replay: same key binds the SAME effect — no duplicate provider call.
+        logger.info({ requestId: req.action_id, component: 'engine', event: 'effect-replay-bound', effect_id: rec.effect_id });
+        effectStatus = 'COMMITTED';
+        go('COMMITTED');
+        s = 'COMMITTED';
+      } else if (rec.stage !== 'AUTHORIZED') {
+        // Mid-flight or failed binding for this key: uncertain outcome (concurrent
+        // submit, crash between stages). Never guess — operator recovery required.
+        go('RECOVERY_REQUIRED');
+        throw Errors.effect(`uncertain effect state for idempotency_key (already ${rec.stage}); operator recovery required`);
+      } else {
+        this.ledger.reserve(rec);
+        this.ledger.executed(rec, `backend:${req.operation}`);
+        this.ledger.verify(rec, true);
+        this.ledger.commit(rec);
+        this.snapshotEffects(req.action_id);
+        effectStatus = 'COMMITTED';
+        s = 'COMMITTED';
+      }
     } else {
       this.step(trace, s, 'COMMITTING');
       s = 'COMMITTING';

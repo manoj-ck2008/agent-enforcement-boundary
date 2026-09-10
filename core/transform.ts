@@ -81,17 +81,51 @@ export function narrowSelect(sql: string, opts: NarrowOpts): { effective_sql: st
   return { effective_sql: effective, removed_fields: removed };
 }
 
-/** Response filtering: strip disallowed keys; classify egress. */
+/** Response filtering (recursive, fail-closed): the allowlist applies at EVERY object
+ * depth, arrays are mapped element-wise. Disallowed keys are stripped wherever they
+ * appear (nested object / array-of-objects / metadata leaks). Subtrees deeper than
+ * MAX_FILTER_DEPTH are stripped (DoS guard against hostile nesting). Primitives pass.
+ * `removed` collects stripped paths (`key` or `parent.child`) for audit. */
+const MAX_FILTER_DEPTH = 32;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function filterValue(v: unknown, allowed: Set<string>, removed: Set<string>, path: string, depth: number): unknown {
+  if (Array.isArray(v)) {
+    return v.map((e) => filterValue(e, allowed, removed, path, depth));
+  }
+  if (!isPlainObject(v)) return v;
+  if (depth >= MAX_FILTER_DEPTH) {
+    removed.add(path || '(root)');
+    return undefined; // stripped: over-deep subtree MUST NOT cross (fail-closed)
+  }
+  const o: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v)) {
+    const p = path ? `${path}.${k}` : k;
+    if (!allowed.has(k)) {
+      removed.add(p);
+      continue;
+    }
+    const fv = filterValue(val, allowed, removed, p, depth + 1);
+    if (fv !== undefined) o[k] = fv;
+    else removed.add(p);
+  }
+  return o;
+}
+
 export function filterRows(rows: Record<string, unknown>[], allowed_fields: string[]): { filtered: Record<string, unknown>[]; removed: string[] } {
   const allowed = new Set(allowed_fields);
   const removedSet = new Set<string>();
   const filtered = rows.map((r) => {
-    const o: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(r)) {
-      if (allowed.has(k)) o[k] = v;
-      else removedSet.add(k);
+    if (!isPlainObject(r)) {
+      removedSet.add('(non-object-row)');
+      return {};
     }
-    return o;
+    return filterValue(r, allowed, removedSet, '', 0) as Record<string, unknown>;
   });
   return { filtered, removed: [...removedSet] };
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { Errors } from './errors.js';
 
 export type EffectStage = 'AUTHORIZED' | 'RESERVED' | 'EXECUTED' | 'VERIFIED' | 'COMMITTED' | 'FAILED';
@@ -18,10 +19,12 @@ export class EffectLedger {
   private byIdempotency = new Map<string, EffectRecord>();
 
   /**
-   * Durability note (ADR-0005): v0.2 ledger is VOLATILE (in-memory). Restart loses
-   * idempotency bindings → implement `DurableEffectStore` (file/SQLite/PG) before
-   * production side effects. Uncertain states MUST transition to RECOVERY_REQUIRED,
-   * never silently to COMMITTED.
+   * Durability (v0.3): in-memory ledger + opt-in atomic file snapshot
+   * (`saveLedgerToFile` / `loadLedgerFromFile`). A snapshot closes the restart
+   * window for COMMITTED bindings; records caught mid-flight (AUTHORIZED…VERIFIED)
+   * reload as-is so the operator can reconcile them to RECOVERY_REQUIRED.
+   * Without a snapshot path the ledger is VOLATILE — never claim durability.
+   * Uncertain states MUST transition to RECOVERY_REQUIRED, never silently COMMITTED.
    */
 
   authorize(idempotency_key: string): EffectRecord {
@@ -76,6 +79,77 @@ export class EffectLedger {
   size(): number {
     return this.byIdempotency.size;
   }
+
+  /** Validated export for snapshots (schema-checked on import). */
+  exportRecords(): EffectRecord[] {
+    return [...this.byIdempotency.values()].map((r) => ({ ...r }));
+  }
+
+  importRecords(records: unknown): void {
+    if (!Array.isArray(records)) throw Errors.effect('ledger snapshot MUST be an array');
+    if (records.length > 100_000) throw Errors.effect('ledger snapshot exceeds 100k records bound');
+    const stages: EffectStage[] = ['AUTHORIZED', 'RESERVED', 'EXECUTED', 'VERIFIED', 'COMMITTED', 'FAILED'];
+    for (const r of records) {
+      if (r === null || typeof r !== 'object') throw Errors.effect('ledger record MUST be an object');
+      const rec = r as Record<string, unknown>;
+      for (const k of ['authorization_id', 'effect_id', 'idempotency_key', 'stage'] as const) {
+        if (typeof rec[k] !== 'string' || (rec[k] as string).length === 0) {
+          throw Errors.effect(`ledger record field ${k} is required`);
+        }
+      }
+      if (!stages.includes(rec.stage as EffectStage)) throw Errors.effect(`ledger record stage invalid: ${String(rec.stage)}`);
+      this.byIdempotency.set(rec.idempotency_key as string, {
+        authorization_id: rec.authorization_id as string,
+        effect_id: rec.effect_id as string,
+        idempotency_key: rec.idempotency_key as string,
+        ...(typeof rec.reservation_id === 'string' ? { reservation_id: rec.reservation_id } : {}),
+        ...(typeof rec.commit_id === 'string' ? { commit_id: rec.commit_id } : {}),
+        ...(typeof rec.provider_correlation === 'string' ? { provider_correlation: rec.provider_correlation } : {}),
+        stage: rec.stage as EffectStage,
+      });
+    }
+  }
+
+  /** Non-COMMITTED bindings: operator reconciliation candidates (→ RECOVERY_REQUIRED). */
+  listUncommitted(): EffectRecord[] {
+    return [...this.byIdempotency.values()].filter((r) => r.stage !== 'COMMITTED').map((r) => ({ ...r }));
+  }
+}
+
+const SNAPSHOT_MAX_BYTES = 1024 * 1024; // 1MB bound: snapshots are bindings, not payloads
+
+/** Atomic snapshot write (tmp + rename). Corrupt/oversize input fails CLOSED. */
+export function saveLedgerToFile(ledger: EffectLedger, path: string): void {
+  const payload = JSON.stringify({ snapshot_version: 1, records: ledger.exportRecords() });
+  if (Buffer.byteLength(payload, 'utf8') > SNAPSHOT_MAX_BYTES) {
+    throw Errors.effect('ledger snapshot exceeds 1MB bound (investigate binding explosion)');
+  }
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, payload, 'utf8');
+  renameSync(tmp, path);
+}
+
+/** Load + schema-validate. Missing file → caller decides (engine treats as fresh). */
+export function loadLedgerFromFile(path: string): EffectLedger {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch {
+    throw Errors.effect(`ledger snapshot unreadable: ${path}`);
+  }
+  if (Buffer.byteLength(raw, 'utf8') > SNAPSHOT_MAX_BYTES) throw Errors.effect('ledger snapshot exceeds 1MB bound');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw Errors.effect('ledger snapshot is not valid JSON (refusing to boot from corrupt bindings)');
+  }
+  if (parsed === null || typeof parsed !== 'object' || (parsed as Record<string, unknown>).snapshot_version !== 1) {
+    throw Errors.effect('ledger snapshot version unsupported (expected snapshot_version=1)');
+  }
+  const ledger = new EffectLedger();
+  ledger.importRecords((parsed as { records: unknown }).records);
+  return ledger;
 }
 
 /** Durable store contract for production ledgers (file/SQLite/PG implementors). */
