@@ -1,4 +1,5 @@
 // Structured logger (§54): JSON lines, severity+timestamp+request/trace/component/event. Never dumps bodies by default.
+// All lines go to STDERR: stdout is reserved for command output (--json stays parseable).
 import { redactObject } from './audit.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -27,8 +28,7 @@ export function log(level: LogLevel, fields: LogFields): void {
     ...safe,
   };
   const out = JSON.stringify(line);
-  if (level === 'error' || level === 'warn') console.error(out);
-  else console.log(out);
+  console.error(out);
 }
 
 export const logger = {

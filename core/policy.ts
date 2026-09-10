@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AgentRequest, Capability, Decision, Evaluation, PolicyFile, PolicyRule } from './types.js';
+import type { AgentRequest, Capability, Decision, EffectType, Evaluation, PolicyFile, PolicyRule } from './types.js';
 import { canonicalize, sha256Hex } from './capability.js';
 import { lte } from './classification.js';
 
@@ -17,6 +17,14 @@ function ruleMatches(rule: PolicyRule, req: AgentRequest): boolean {
   return true;
 }
 
+/** F27: explicit effect declaration wins; substring heuristic is fallback only (linted). */
+export function inferEffectType(operation: string, explicit?: EffectType): EffectType {
+  if (explicit) return explicit;
+  const o = operation.toLowerCase();
+  if (o.includes('delete') || o.includes('write') || o.includes('send') || o.includes('pay') || o.includes('deploy') || o.includes('mutate') || o.includes('execute')) return 'WRITE';
+  return 'READ';
+}
+
 function buildCapability(rule: PolicyRule, req: AgentRequest, hash: string): Capability {
   return {
     capability_version: '1',
@@ -30,8 +38,8 @@ function buildCapability(rule: PolicyRule, req: AgentRequest, hash: string): Cap
       allowed_fields: rule.transform?.allowed_fields,
     },
     data_policy: { maximum_classification: rule.when?.classification_lte ?? 'INTERNAL' },
-    egress: { allowed_destinations: undefined },
-    effects: { type: req.operation.includes('delete') || req.operation.includes('write') || req.operation.includes('send') ? 'WRITE' : 'READ' },
+    egress: { allowed_destinations: rule.egress?.allowed_destinations ? [...rule.egress.allowed_destinations] : undefined },
+    effects: { type: inferEffectType(req.operation, rule.effects) },
     approval: { required: rule.require_approval ?? false },
     policy_version: hash,
     evidence: { receipt: 'required' },
@@ -91,13 +99,42 @@ export function evaluate(policy: PolicyFile, req: AgentRequest): Evaluation {
 
 export function validatePolicy(p: PolicyFile): string[] {
   const errs: string[] = [];
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return ['policy MUST be an object'];
   if (!p.policy_version) errs.push('policy_version is required');
   if (!Array.isArray(p.rules) || p.rules.length === 0) errs.push('at least one rule is required');
   const ids = new Set<string>();
-  for (const r of p.rules) {
-    if (!r.id) errs.push('rule.id is required');
+  const EFFECTS = ['READ', 'OBSERVE', 'TRANSFORM', 'WRITE', 'SEND', 'DELETE', 'EXECUTE', 'DEPLOY', 'PAY', 'MUTATE'];
+  for (const r of p.rules ?? []) {
+    if (!r || typeof r !== 'object') { errs.push('rule MUST be an object'); continue; }
+    if (!r.id || typeof r.id !== 'string') errs.push('rule.id is required (non-empty string)');
     if (ids.has(r.id)) errs.push(`duplicate rule id ${r.id}`);
     ids.add(r.id);
+    if (typeof r.permit !== 'boolean') errs.push(`rule ${r.id}: permit MUST be boolean`);
+    for (const f of ['principal', 'operation'] as const) {
+      if (r[f] !== undefined && (typeof r[f] !== 'string' || (r[f] as string).length === 0)) {
+        errs.push(`rule ${r.id}: ${f} MUST be a non-empty string when present`);
+      }
+    }
+    if (r.transform !== undefined) {
+      const t = r.transform as Record<string, unknown>;
+      if (t === null || typeof t !== 'object') errs.push(`rule ${r.id}: transform MUST be an object`);
+      else {
+        if (t.max_rows !== undefined && (!Number.isInteger(t.max_rows) || (t.max_rows as number) <= 0)) {
+          errs.push(`rule ${r.id}: transform.max_rows MUST be a positive integer`);
+        }
+        if (t.allowed_fields !== undefined && (!Array.isArray(t.allowed_fields) || (t.allowed_fields as unknown[]).some((f) => typeof f !== 'string' || f.length === 0))) {
+          errs.push(`rule ${r.id}: transform.allowed_fields MUST be non-empty strings`);
+        }
+      }
+    }
+    if (r.egress !== undefined) {
+      const g = r.egress as Record<string, unknown>;
+      if (g === null || typeof g !== 'object' || !Array.isArray(g.allowed_destinations) || (g.allowed_destinations as unknown[]).some((d) => typeof d !== 'string' || (d as string).length === 0)) {
+        errs.push(`rule ${r.id}: egress.allowed_destinations MUST be non-empty strings`);
+      }
+    }
+    if (r.effects !== undefined && !EFFECTS.includes(r.effects)) errs.push(`rule ${r.id}: effects MUST be one of ${EFFECTS.join('|')}`);
+    if (r.require_approval !== undefined && typeof r.require_approval !== 'boolean') errs.push(`rule ${r.id}: require_approval MUST be boolean`);
   }
   return errs;
 }
@@ -135,6 +172,9 @@ export function lintPolicy(p: PolicyFile): string[] {
     }
     if (r.require_approval && !r.permit) {
       findings.push(`WARN: rule ${r.id} sets require_approval on a forbid rule (impossible condition / dead approval)`);
+    }
+    if (r.permit && !r.effects && r.operation && r.operation !== '*') {
+      findings.push(`INFO: rule ${r.id} omits explicit effects; substring heuristic applies (declare effects: READ|WRITE|… to pin it)`);
     }
     if (r.transform && !r.permit) {
       findings.push(`INFO: rule ${r.id} declares transform on forbid (shadowed transform; check ordering)`);

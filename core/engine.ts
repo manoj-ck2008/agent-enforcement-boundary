@@ -5,7 +5,7 @@ import { assertTransition } from './state-machine.js';
 import { evaluate, policyHash, hashOf } from './policy.js';
 import { resolveIdentity } from './identity.js';
 import { narrowSelect, filterRows } from './transform.js';
-import { sinkAllowed } from './classification.js';
+import { isClassification, sinkAllowed } from './classification.js';
 import { FlowSession } from './info-flow.js';
 import { EffectLedger, loadLedgerFromFile, saveLedgerToFile } from './effects.js';
 import { hashValue, signReceipt, defaultExpiry } from './receipts.js';
@@ -70,18 +70,39 @@ export class BoundaryEngine {
     trace.push({ from, to });
   }
 
-  execute(req: AgentRequest, backendRows: Record<string, unknown>[] = []): EngineResult {
+  execute(req: AgentRequest, backendRows: Record<string, unknown>[] = [], rowLabels: Classification[] = []): EngineResult {
     const trace: { from: ActionState; to: ActionState }[] = [];
     let s: ActionState = 'RECEIVED';
-    const go = (to: ActionState) => { this.step(trace, s, to); s = to; };
+    // F19: every transition emits a machine-readable audit event (spec mandate).
+    const audit = (event: string, extra: Record<string, unknown> = {}) => {
+      logger.info({
+        requestId: req.action_id, component: 'engine', event,
+        principal: req.principal?.id, resource: req.resource, operation: req.operation,
+        policy_version: this.opts.policy.policy_version, state: s, ...extra,
+      });
+    };
+    const go = (to: ActionState) => { const from = s; this.step(trace, s, to); s = to; audit('transition', { from, to }); };
 
-    // IDENTIFIED
-    const id = resolveIdentity(req.principal);
+    // IDENTIFIED — F09: identity failure lands in INVALID with audit, never stuck silent.
+    let id: { agent: string; tenant: string; delegation_chain: string[] };
+    try {
+      const resolved = resolveIdentity(req.principal);
+      id = { agent: resolved.agent, tenant: resolved.tenant, delegation_chain: resolved.delegation_chain };
+    } catch (e) {
+      go('INVALID');
+      audit('denial', { decision: 'INVALID', reason: (e as Error).message });
+      throw e;
+    }
     go('IDENTIFIED');
 
-    // NORMALIZED (minimal normalization: trim SQL, default classification)
+    // NORMALIZED — F10: classification allowlist enforced here (fail-closed INVALID).
     const normalized = { ...req, sql: req.sql?.trim(), classification: req.classification ?? 'INTERNAL' as Classification };
     if (!normalized.operation || !normalized.resource) { go('INVALID'); throw Errors.policy('operation and resource are required'); }
+    if (!isClassification(normalized.classification)) {
+      go('INVALID');
+      audit('denial', { decision: 'INVALID', reason: `unknown classification ${String(normalized.classification)}` });
+      throw Errors.policy(`unknown classification ${String(normalized.classification)}`);
+    }
     go('NORMALIZED');
 
     // AUTHORIZED — U1 fail-closed: only ALLOW/TRANSFORM proceed. REQUIRE_APPROVAL /
@@ -96,6 +117,12 @@ export class BoundaryEngine {
     if (evalr.decision === 'REQUIRE_APPROVAL' || evalr.decision === 'REQUIRE_STEP_UP') {
       go('DENIED');
       throw Errors.auth(`${evalr.decision}: approval required for ${normalized.operation} (no approval token presented; fail-closed I5)`);
+    }
+    // F05/I1: a null capability MUST NOT execute — neutralizes on_error=allow fail-open.
+    if (!evalr.capability) {
+      go('DENIED');
+      logger.info({ requestId: req.action_id, component: 'engine', event: 'denial', principal: id.agent, resource: normalized.resource, operation: normalized.operation, decision: 'DENY', state: s, reason: 'null capability (fail-closed I1)' });
+      throw Errors.auth(`DENY: null capability for ${normalized.operation} (fail-closed I1)`);
     }
     go('AUTHORIZED');
 
@@ -123,9 +150,14 @@ export class BoundaryEngine {
     // EXECUTING (backend sees ONLY effective request; here injected rows simulate backend)
     go('EXECUTING');
 
-    // OBSERVED
+    // OBSERVED — F04: session label = max(request label, row labels). Row labels come
+    // from adapters (server-side knowledge); the requester's declaration alone is untrusted.
     const session = new FlowSession(req.action_id || randomUUID());
     session.ingest(normalized.classification, normalized.resource);
+    for (const rl of rowLabels) {
+      if (!isClassification(rl)) { go('RESPONSE_POLICY_ERROR'); throw Errors.dataPolicy(`unknown row classification ${String(rl)}`); }
+      session.ingest(rl, `${normalized.resource}:row`);
+    }
     go('OBSERVED');
 
     // FILTERED (response filtering + egress check) — U3 deny-by-default:
@@ -135,15 +167,18 @@ export class BoundaryEngine {
     const sinkMax = this.opts.sinkMax ?? 'INTERNAL';
     const dataLabel = session.current();
     const dest = normalized.destination;
-    const destPermitted = dest ? (evalr.capability?.egress?.allowed_destinations ?? []).includes(dest) : true;
-    if (!sinkAllowed(dataLabel, sinkMax) && !destPermitted) {
+    // F06: an explicit capability allowlist narrows destinations (deny even when sink allows).
+    const allowlist = evalr.capability?.egress?.allowed_destinations;
+    if (dest && allowlist !== undefined && !allowlist.includes(dest)) {
+      go('RESPONSE_POLICY_ERROR');
+      throw Errors.dataPolicy(`egress denied: ${dest} not in capability destinations [${allowlist.join(', ')}]`);
+    }
+    // Above-cap data crosses ONLY on an explicit grant (listed destination).
+    // An undefined allowlist grants nothing beyond the sink cap (U3 deny-by-default).
+    const listed = !!dest && allowlist !== undefined && allowlist.includes(dest);
+    if (!sinkAllowed(dataLabel, sinkMax) && !listed) {
       go('RESPONSE_POLICY_ERROR');
       throw Errors.dataPolicy(`egress denied: ${dataLabel} data to ${dest ?? '(no destination)'} (sink cap ${sinkMax})`);
-    }
-    if (!sinkAllowed(dataLabel, sinkMax) && sinkMax !== dataLabel && !dest) {
-      // No destination permit can cure over-classified data without explicit egress grant.
-      go('RESPONSE_POLICY_ERROR');
-      throw Errors.dataPolicy(`egress denied: ${dataLabel} exceeds sink cap ${sinkMax} (I4)`);
     }
     void removedResp;
     go('FILTERED');
@@ -160,10 +195,10 @@ export class BoundaryEngine {
         logger.info({ requestId: req.action_id, component: 'engine', event: 'effect-replay-bound', effect_id: rec.effect_id });
         effectStatus = 'COMMITTED';
         go('COMMITTED');
-        s = 'COMMITTED';
       } else if (rec.stage !== 'AUTHORIZED') {
         // Mid-flight or failed binding for this key: uncertain outcome (concurrent
-        // submit, crash between stages). Never guess — operator recovery required.
+        // submit, crash between stages). Record it and require operator recovery.
+        this.ledger.markUncertain(rec, `duplicate submission while ${rec.stage}`);
         go('RECOVERY_REQUIRED');
         throw Errors.effect(`uncertain effect state for idempotency_key (already ${rec.stage}); operator recovery required`);
       } else {
@@ -173,13 +208,12 @@ export class BoundaryEngine {
         this.ledger.commit(rec);
         this.snapshotEffects(req.action_id);
         effectStatus = 'COMMITTED';
-        s = 'COMMITTED';
+        go('COMMITTED');
       }
     } else {
-      this.step(trace, s, 'COMMITTING');
-      s = 'COMMITTING';
-      this.step(trace, s, 'COMMITTED');
-      s = 'COMMITTED';
+      // READ fast-path still traverses commit states via go() so audit stays uniform.
+      go('COMMITTING');
+      go('COMMITTED');
       effectStatus = 'READ_COMMITTED';
     }
 

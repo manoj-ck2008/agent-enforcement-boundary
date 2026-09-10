@@ -28,7 +28,8 @@ export function validateCapability(c: Capability): void {
   }
 }
 
-/** I3: child ⊆ parent on fields, max_rows, classification, destinations. */
+/** I3: child ⊆ parent on fields, max_rows, classification, destinations, purpose,
+ * temporal window, resource, operation, scope, rate. Anything uncompared is a bypass. */
 export function isAttenuated(child: Capability, parent: Capability): boolean {
   const cf = new Set(child.constraints?.allowed_fields ?? []);
   const pf = new Set(parent.constraints?.allowed_fields ?? []);
@@ -50,6 +51,16 @@ export function isAttenuated(child: Capability, parent: Capability): boolean {
   if (child.purpose?.id && parent.purpose?.id && child.purpose.id !== parent.purpose.id) return false;
   // temporal narrowing: child window must sit inside parent window
   if (!isTemporalSubset(child.temporal, parent.temporal)) return false;
+  // resource/operation narrowing: no pivots (F02)
+  if (child.resource.type !== parent.resource.type) return false;
+  if (child.operation.type !== parent.operation.type) return false;
+  const pscope = parent.resource.scope ?? {};
+  for (const [k, v] of Object.entries(child.resource.scope ?? {})) {
+    if (pscope[k] !== undefined && pscope[k] !== v) return false;
+  }
+  // rate narrowing: child allowance must not exceed parent allowance (unbounded parent + bounded child = narrowing, ok)
+  const crate = child.rate?.max_per_minute ?? null, prate = parent.rate?.max_per_minute ?? null;
+  if ((crate ?? Infinity) > (prate ?? Infinity)) return false;
   return true;
 }
 
@@ -63,8 +74,12 @@ export function isTemporalSubset(
   child?: { not_before?: string | null; not_after?: string | null },
   parent?: { not_before?: string | null; not_after?: string | null },
 ): boolean {
-  if (!child || (!child.not_before && !child.not_after)) return true; // no constraint ⊆ anything
-  const cb = ts(child.not_before), ca = ts(child.not_after);
+  const cBounded = !!child && (!!child.not_before || !!child.not_after);
+  const pBounded = !!parent && (!!parent.not_before || !!parent.not_after);
+  // F01: unbounded child vs bounded parent is WIDENING, not attenuation.
+  if (!cBounded && pBounded) return false;
+  if (!cBounded) return true; // both unbounded
+  const cb = ts(child!.not_before), ca = ts(child!.not_after);
   const pb = ts(parent?.not_before), pa = ts(parent?.not_after);
   if (cb !== null && pb !== null && cb < pb) return false;
   if (ca !== null && pa !== null && ca > pa) return false;

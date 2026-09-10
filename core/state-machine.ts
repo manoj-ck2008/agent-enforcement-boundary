@@ -35,7 +35,10 @@ export function assertTransition(from: ActionState, to: ActionState): void {
     // DENIED is reachable from NORMALIZED only; POLICY_ERROR from auth failures
     if (to === 'DENIED' && from === 'NORMALIZED') return;
     if (to === 'POLICY_ERROR' && (from === 'NORMALIZED' || from === 'IDENTIFIED')) return;
-    if (to === 'CANCELLED') return;
+    // INVALID covers identity + normalization failures (F09/F10)
+    if (to === 'INVALID' && (from === 'RECEIVED' || from === 'IDENTIFIED')) return;
+    // F08: CANCELLED only from pre-commit states — never skips the I7 chain into commit.
+    if (to === 'CANCELLED' && ['RECEIVED', 'IDENTIFIED', 'NORMALIZED', 'AUTHORIZED', 'TRANSFORMED', 'EXECUTING', 'OBSERVED', 'FILTERED', 'COMMITTING'].includes(from)) return;
     throw Errors.state(`illegal transition ${from} -> ${to}`);
   }
 }

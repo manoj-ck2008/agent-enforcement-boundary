@@ -19,7 +19,7 @@ export function resolveIdentity(p: Principal): IdentityContext {
     return { agent: p.id, tenant: p.tenant ?? 'default', region: p.region, delegation_chain: [...(p.delegated_from ?? [])] };
   }
   if (p.type === 'human') {
-    return { human: p.id, agent: p.id, tenant: p.tenant ?? 'default', delegation_chain: [] };
+    return { human: p.id, agent: p.id, tenant: p.tenant ?? 'default', delegation_chain: [...(p.delegated_from ?? [])] };
   }
   return { agent: p.id, service: p.type === 'service' ? p.id : undefined, tool: p.type === 'tool' ? p.id : undefined, tenant: p.tenant ?? 'default', delegation_chain: [...(p.delegated_from ?? [])] };
 }

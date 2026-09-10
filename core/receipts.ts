@@ -33,7 +33,7 @@ export function defaultExpiry(fromIso?: string, hours = 24): string {
   return new Date((Number.isNaN(base) ? Date.now() : base) + hours * 3600_000).toISOString();
 }
 
-export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: number; enforceExpiry?: boolean }): boolean {
+export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: number; enforceExpiry?: boolean; allowMissingExpiry?: boolean }): boolean {
   const { signature, ...unsigned } = r;
   const payload = Buffer.from(canonicalize(unsigned), 'utf8');
   try {
@@ -42,10 +42,11 @@ export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: n
   } catch {
     return false;
   }
-  if (opts?.enforceExpiry !== false && r.expires_at) {
-    const now = opts?.now ?? Date.now();
-    const exp = Date.parse(r.expires_at);
-    if (!Number.isNaN(exp) && now > exp) return false;
-  }
+  if (opts?.enforceExpiry === false) return true; // explicit opt-out (testing only, never prod)
+  // F20: strict by default — a receipt without expiry verifies FOREVER otherwise.
+  if (!r.expires_at) return opts?.allowMissingExpiry === true;
+  const now = opts?.now ?? Date.now();
+  const exp = Date.parse(r.expires_at);
+  if (!Number.isNaN(exp) && now > exp) return false;
   return true;
 }

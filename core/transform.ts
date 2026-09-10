@@ -1,6 +1,28 @@
 // AST-aware SELECT narrowing. Rejects anything it cannot prove non-expanding.
 import { Errors } from './errors.js';
 
+/** Literal tokens that can form tautologies: quoted strings, numbers, TRUE/FALSE/NULL. */
+const LIT = String.raw`(?:'[^']*'|"[^"]*"|\bTRUE\b|\bFALSE\b|\bNULL\b|\d+(?:\.\d+)?)`;
+
+function normLit(lit: string): string {
+  const t = lit.trim().toUpperCase();
+  if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) {
+    return `Q:${t.slice(1, -1)}`;
+  }
+  return `K:${t}`;
+}
+
+/** True when WHERE contains `OR <literal> = <same literal>` (any literal shape). */
+export function hasOrTautology(where: string): boolean {
+  if (!/\bOR\b/i.test(where)) return false;
+  const re = new RegExp(`\\bOR\\b[^;]*?(${LIT})\\s*=\\s*(${LIT})`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(where)) !== null) {
+    if (normLit(m[1]) === normLit(m[2])) return true;
+  }
+  return false;
+}
+
 export interface ParsedSelect {
   fields: string[] | '*';
   table: string;
@@ -35,10 +57,11 @@ export function parseSelect(sql: string): ParsedSelect {
     if (re.test(sql) || re.test(upper)) throw Errors.transform(`refusing: forbidden construct ${label} (fail-closed, I2)`);
   }
   const where = m[4]?.trim() ?? '';
-  // Reject stacked predicates that attempt tautology bypass of tenant isolation auditability.
-  // (Tenant AND still applies, but tautologies indicate attack intent → deny for forensic clarity.)
-  if (/\bOR\b\s+['\d]?\s*=?\s*['\d]?1['\d]?\s*=\s*['\d]?1/i.test(` ${where} `)) {
-    throw Errors.transform('refusing: OR 1=1 tautology in WHERE (fail-closed)');
+  // F07: reject tautological comparisons after OR — any literal=literal shape
+  // (1=1, 'a'='a', 2=2, TRUE=TRUE), not just 1=1. Tenant AND still applies, but
+  // tautologies signal exfiltration intent → deny for forensic clarity.
+  if (hasOrTautology(where)) {
+    throw Errors.transform('refusing: OR-tautology in WHERE (fail-closed)');
   }
   const fields = rawFields === '*' ? '*' : rawFields.split(',').map((f) => f.trim()).filter(Boolean);
   if (fields !== '*' && fields.some((f) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(f))) {

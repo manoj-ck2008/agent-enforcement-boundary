@@ -42,6 +42,8 @@ export interface PolicyRule {
   operation?: string; // e.g. customer.search or '*'
   when?: { purpose?: string; classification_lte?: Classification };
   transform?: { max_rows?: number; allowed_fields?: string[]; tenant_scope?: string };
+  egress?: { allowed_destinations?: string[] };
+  effects?: EffectType; // explicit; omitted => heuristic fallback (linted)
   require_approval?: boolean;
   description?: string;
 }
@@ -100,7 +102,7 @@ export interface Receipt {
 export type AuditEventType =
   | 'authorization' | 'denial' | 'transformation' | 'data-filter'
   | 'effect' | 'approval' | 'delegation' | 'policy-change'
-  | 'receipt' | 'security-violation';
+  | 'receipt' | 'security-violation' | 'transition';
 
 export interface AuditEvent {
   event: AuditEventType;

@@ -1,10 +1,16 @@
 import type { Classification } from './types.js';
+import { Errors } from './errors.js';
 
 const ORDER: Classification[] = ['PUBLIC', 'INTERNAL', 'CONFIDENTIAL', 'RESTRICTED', 'SECRET'];
 
+export function isClassification(v: unknown): v is Classification {
+  return typeof v === 'string' && (ORDER as string[]).includes(v);
+}
+
 export function rank(c: Classification): number {
   const i = ORDER.indexOf(c);
-  if (i < 0) throw new Error(`unknown classification ${c}`);
+  // F10: fail CLOSED with a typed error (caught by evaluate → DENY; engine pre-validates → INVALID).
+  if (i < 0) throw Errors.policy(`unknown classification ${String(c)}`);
   return i;
 }
 
