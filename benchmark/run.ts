@@ -1,5 +1,5 @@
-// Reproducible benchmarks (v0.2): policy / transform / filter / receipt / full-request / concurrency.
-// Methodology recorded in docs/benchmarks/METHODOLOGY.md; raw JSON to stdout.
+// Reproducible benchmarks (v0.3): policy / transform / filter / receipt / full-request /
+// concurrency + large-policy + large-response. Methodology: docs/benchmarks/METHODOLOGY.md.
 export async function runBenchmark(): Promise<void> {
   const { evaluate } = await import('../core/policy.js');
   const { narrowSelect, filterRows } = await import('../core/transform.js');
@@ -35,6 +35,17 @@ export async function runBenchmark(): Promise<void> {
   const receiptLat = await measure(500, () => signReceipt(unsigned, kp.privateKey));
   const eng = new BoundaryEngine({ policy, privateKeyPem: kp.privateKey });
   const fullLat = await measure(500, () => eng.execute({ ...req, action_id: `bench-${Math.random()}`, purpose: undefined } as never, [{ id: 1, name: 'a', status: 'x', ssn: 's' }]));
+  // large policy: 300 rules, match on last (worst-case scan)
+  const bigPolicy: P = {
+    policy_version: 'bench-big', rules: [
+      ...Array.from({ length: 299 }, (_, i) => ({ id: `deny-${i}`, permit: false, principal: `nobody-${i}`, operation: `never.${i}` })),
+      { id: 'r-last', permit: true, principal: 'support-agent', operation: 'customer.search', when: { classification_lte: 'INTERNAL' as const }, transform: { max_rows: 25, allowed_fields: ['id', 'name', 'status'] } },
+    ],
+  };
+  const bigPolicyLat = await measure(500, () => evaluate(bigPolicy, req as never), 50);
+  // large response: 2000 nested rows through the recursive filter
+  const bigRows = Array.from({ length: 2000 }, (_, i) => ({ id: i, name: 'a', status: 'x', ssn: 's', profile: { nick: 'n', ssn: 's' } }));
+  const bigFilterLat = await measure(200, () => filterRows(bigRows, ['id', 'name', 'status']), 10);
   // concurrency smoke: 50 parallel full-request executions
   const concStart = performance.now();
   await Promise.all(Array.from({ length: 50 }, (_, i) => Promise.resolve().then(() => eng.execute({ ...req, action_id: `conc-${i}-${Date.now()}` } as never, []))));
@@ -42,14 +53,16 @@ export async function runBenchmark(): Promise<void> {
   const mem = process.memoryUsage();
 
   console.log(JSON.stringify({
-    version: 'bench-v0.2',
-    methodology: 'node:performance.now, 100 warmup, localhost, n=2000/500, sorted percentiles; see docs/benchmarks/METHODOLOGY.md',
+    version: 'bench-v0.3',
+    methodology: 'node:performance.now, 100 warmup (10-50 for large dims), localhost, sorted percentiles; see docs/benchmarks/METHODOLOGY.md',
     environment: { node: process.version, platform: process.platform, commit: process.env.GIT_COMMIT ?? 'working-tree' },
     policy_evaluation_ms: policyLat,
     query_transform_ms: xfLat,
     response_filter_ms: filterLat,
     receipt_sign_ms: receiptLat,
     full_request_ms: fullLat,
+    large_policy_300_rules_ms: bigPolicyLat,
+    large_response_2000_rows_ms: bigFilterLat,
     concurrency_50x_ms: concMs,
     memory_bytes: { rss: mem.rss, heapUsed: mem.heapUsed },
     note: 'Targets (CI gate): policy p99 < 1ms, transform p99 < 1ms, full p99 < 5ms on reference runner. Regressions >20% fail CI (see docs/benchmarks/REGRESSION_GATE.md).',

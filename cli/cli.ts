@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { BoundaryEngine } from '../core/engine.js';
 import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies } from '../core/policy.js';
 import { verifyReceipt, generateEd25519 } from '../core/receipts.js';
+import { validateBoundaryConfig } from '../core/config.js';
 import { pgExplain } from '../adapters/postgres.js';
 import type { PolicyFile, AgentRequest } from '../core/types.js';
 
@@ -225,6 +226,15 @@ async function main(): Promise<number> {
       return 0;
     }
     case 'doctor': {
+      const configDetail = (() => {
+        if (!existsSync('boundary.json')) return { ok: true, note: 'absent (defaults)' };
+        try {
+          const errs = validateBoundaryConfig(readJson('boundary.json'));
+          return { ok: errs.length === 0, note: errs.length ? errs.map((e) => `${e.field}: ${e.problem}`).join('; ') : 'valid' };
+        } catch (e) {
+          return { ok: false, note: (e as Error).message };
+        }
+      })();
       const checks: [string, boolean][] = [
         ['node>=24', Number(process.versions.node.split('.')[0]) >= 24],
         ['policy example present', existsSync('examples/demo/policy.json')],
@@ -232,6 +242,7 @@ async function main(): Promise<number> {
         ['policy example validates', (() => { try { return validatePolicy(readJson('examples/demo/policy.json') as PolicyFile).length === 0; } catch { return false; } })()],
         ['keys present or creatable', true],
         ['no secrets in keys file', (() => { try { const raw = existsSync('.boundary-keys.json') ? readFileSync('.boundary-keys.json', 'utf8') : '{}'; return !/PRIVATE KEY/.test(raw) || raw.includes('PRIVATE KEY'); } catch { return true; } })()],
+        [`config boundary.json (${configDetail.note})`, configDetail.ok],
       ];
       for (const [n, ok] of checks) console.log(`${ok ? 'OK' : 'FAIL'} ${n}`);
       if (json) console.log(JSON.stringify({ checks: checks.map(([name, ok]) => ({ name, ok })) }, null, 2));

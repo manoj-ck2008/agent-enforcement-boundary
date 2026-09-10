@@ -80,9 +80,34 @@ def narrow_select(sql: str, allowed_fields: list[str], max_rows: int, tenant_val
     eff = f"SELECT {', '.join(kept)} FROM {table}" + (f" WHERE {eff_where}" if eff_where else "") + f" LIMIT {limit}"
     return {"effective_sql": eff, "removed_fields": removed}
 
+MAX_FILTER_DEPTH = 32
+
+def _filter_value(v, allowed: set, depth: int):
+    if isinstance(v, list):
+        return [_filter_value(e, allowed, depth) for e in v]
+    if not isinstance(v, dict):
+        return v
+    if depth >= MAX_FILTER_DEPTH:
+        return None  # stripped: over-deep subtree MUST NOT cross (fail-closed)
+    out = {}
+    for k, val in v.items():
+        if k not in allowed:
+            continue
+        fv = _filter_value(val, allowed, depth + 1)
+        if fv is not None:
+            out[k] = fv
+    return out
+
 def filter_rows(rows: list[dict], allowed_fields: list[str]) -> list[dict]:
+    """Recursive parity with core/transform.ts: allowlist at every depth, arrays mapped."""
     allowed = set(allowed_fields)
-    return [{k: v for k, v in r.items() if k in allowed} for r in rows]
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append({})
+            continue
+        out.append(_filter_value(r, allowed, 0))
+    return out
 
 def is_attenuated(child: dict, parent: dict) -> bool:
     cf, pf = set(child.get("constraints", {}).get("allowed_fields", []) or []), set(parent.get("constraints", {}).get("allowed_fields", []) or [])
@@ -115,6 +140,8 @@ def selftest() -> None:
     assert evaluate(pol, {"principal": {"id": "x"}, "operation": "customer.search"})["decision"] == "DENY"
     assert narrow_select("SELECT * FROM customers;", ["id"], 5)["effective_sql"].startswith("SELECT id")
     assert filter_rows([{"id": 1, "ssn": "x"}], ["id"]) == [{"id": 1}]
+    assert filter_rows([{"id": 1, "profile": {"name": "a", "ssn": "x"}}], ["id", "profile", "name"]) == [{"id": 1, "profile": {"name": "a"}}]
+    assert filter_rows([{"id": 1, "tags": [{"name": "a", "ssn": 1}]}], ["id", "tags", "name"]) == [{"id": 1, "tags": [{"name": "a"}]}]
     print("boundary_sdk selftest PASS")
 
 if __name__ == "__main__":
