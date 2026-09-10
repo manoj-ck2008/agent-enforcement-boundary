@@ -1,4 +1,8 @@
-# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.2 (v0.1 baseline + hardening pass)
+# FINAL_EXECUTION_REPORT — Agent Enforcement Boundary v0.3 (v0.1 baseline + hardening + depth/durability)
+
+## 0b. v0.3 Addendum (2026-09-10, autonomous continuation)
+
+Depth + durability tranche. Deltas: recursive response filtering (nested/array/depth-guard + `removed` paths; L2-04/L2-05 corpus); atomic effect snapshots + engine `effectSnapshotPath` + `listUncommitted` recovery candidates (spec `effect-lifecycle` v0.3); `core/config.ts` fail-early validation + `doctor` config check (§88); bench large-policy + large-response dims; Python filter parity. Validation (this pass): unit + conformance + policy + Python selftest + bench gate (see below). Verdict unchanged: EVALUATION-READY, NOT RELEASE-READY (console, Cedar import, external audit, auto-reconciliation pending).
 
 ## 0. v0.2 Addendum (2026-09-10, autonomous completion Phase A–V partial)
 
