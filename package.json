@@ -1,6 +1,6 @@
 {
   "name": "agent-enforcement-boundary",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Open-source runtime that enforces what AI agents may read, send, and change at the resource boundary",

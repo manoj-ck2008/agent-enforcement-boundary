@@ -75,7 +75,9 @@ def narrow_select(sql: str, allowed_fields: list[str], max_rows: int, tenant_val
     if not kept:
         raise ValueError("DENY: no allowed fields remain")
     limit = min(int(lim) if lim else max_rows, max_rows)
-    pred = f"tenant = '{tenant_value}'" if tenant_value else ""
+    # F28: quote-escape parity with core/transform.ts ('' doubling). Demo-side only.
+    safe_tenant = (tenant_value or "").replace("'", "''")
+    pred = f"tenant = '{safe_tenant}'" if tenant_value else ""
     eff_where = f"({where}) AND {pred}" if where and pred else (where or pred)
     eff = f"SELECT {', '.join(kept)} FROM {table}" + (f" WHERE {eff_where}" if eff_where else "") + f" LIMIT {limit}"
     return {"effective_sql": eff, "removed_fields": removed}
@@ -129,10 +131,17 @@ def is_attenuated(child: dict, parent: dict) -> bool:
         return False
     return True
 
-def verify_receipt_offline(receipt: dict) -> bool:
-    """Structural verification only (no crypto in stdlib Ed25519 on all versions) — use TS verify for cryptographic proof."""
+def check_receipt_shape(receipt: dict) -> bool:
+    """F29: STRUCTURAL check only — presence of required fields. This is NOT a
+    signature verification (no Ed25519 here). For cryptographic proof use the
+    TypeScript `verifyReceipt` or `boundary verify`. NEVER treat True as verified."""
     required = ["receipt_version", "action_id", "principal", "policy_hash", "input_hash", "output_hash", "signature"]
     return all(k in receipt for k in required)
+
+def verify_receipt_offline(receipt: dict) -> bool:
+    """DEPRECATED alias for check_receipt_shape. Kept for compat; the old name
+    falsely implied cryptographic verification. Do not use in new code."""
+    return check_receipt_shape(receipt)
 
 def selftest() -> None:
     pol = {"policy_version": "t", "rules": [{"id": "a", "permit": True, "principal": "support-agent", "operation": "customer.search"}]}

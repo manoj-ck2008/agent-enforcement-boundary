@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // boundary CLI — stable exit codes, human + machine output (--json).
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
 import { BoundaryEngine } from '../core/engine.js';
 import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies } from '../core/policy.js';
 import { verifyReceipt, generateEd25519 } from '../core/receipts.js';
@@ -28,11 +28,16 @@ function helpFor(topic: string): string {
     'policy lint': 'policy lint <policy.json> [--json]: static findings (HIGH/WARN/INFO). Exit 0 always.',
     'policy test': 'policy test <policy> <tests.json>: pos/neg/boundary cases. Exit 3 on failure.',
     'policy diff': 'policy diff <a.json> <b.json> [--json]: added/removed/changed rule ids.',
-    verify: 'verify <receipt.json> --key <pubkey.pem|keys.json> [--json]: Ed25519 verify + expiry. Exit 5 on INVALID.',
+    verify: 'verify <receipt.json> --key <pubkey.pem|keys.json> [--json]: Ed25519 verify + expiry (strict: missing expiry INVALID). Exit 5 on INVALID.',
     replay: 'replay <policy> <request> [--rows rows.json]: prove effectively-once via same idempotency_key. Exit 7 on mismatch.',
+    inspect: 'inspect <file.json> [--json]: pretty-print a receipt/request/policy file (offline, no enforcement).',
+    scan: 'scan [<policy.json>] [--json]: validate + lint one policy (defaults to examples/demo/policy.json).',
+    'diff-policy': 'diff-policy <a.json> <b.json> [--json]: added/removed/changed rule ids (alias of policy diff).',
+    policy: 'policy validate|lint|test|diff: validate <p> (exit 2) · lint <p> · test <p> <tests> (exit 3) · diff <a> <b>.',
+    help: 'help [command]: this text. Also: <command> --help.',
     benchmark: 'benchmark: reproducible micro-benchmarks (JSON methodology + p50/p95/p99).',
-    doctor: 'doctor [--json]: runtime + policy + key health checks. Exit 6 on failure.',
-    wrap: 'wrap (EXPERIMENTAL): in-process adapter guidance for embedded mode.',
+    doctor: 'doctor [--json]: runtime + policy + key + config health checks. Exit 6 on failure.',
+    wrap: 'wrap (EXPERIMENTAL): embedded adapter integration points (in-process). Sidecar/gateway packaging is roadmap, not this command.',
   };
   return helps[topic] ?? `no help for "${topic}". Commands: init|run|simulate|explain|trace-policy|policy validate|lint|test|diff|verify|replay|benchmark|doctor|wrap`;
 }
@@ -42,12 +47,22 @@ function engineFor(policyPath: string): BoundaryEngine {
   let keys: { publicKey: string; privateKey: string };
   if (existsSync(keyPath)) keys = readJson(keyPath) as typeof keys;
   else {
+    // F15: key creation is LOUD, restrictive, and dev-only — never silent sprawl.
     const kp = generateEd25519();
     keys = { publicKey: kp.publicKey, privateKey: kp.privateKey };
-    writeFileSync(keyPath, JSON.stringify(keys, null, 2));
+    writeFileSync(keyPath, JSON.stringify(keys, null, 2), { mode: 0o600 });
+    try { chmodSync(keyPath, 0o600); } catch { /* best-effort (win32) */ }
+    console.error(`WARNING: generated DEV-ONLY signing keys at ${keyPath} (mode 0600 best-effort). Never commit; rotate via kid; use HSM/KMS in production.`);
   }
   const policy = readJson(policyPath) as PolicyFile;
   return new BoundaryEngine({ policy, privateKeyPem: keys.privateKey });
+}
+
+/** F16: missing positionals are usage errors (exit 2), never exit-99 crashes. */
+function need(positional: string[], n: number, usage: string): number | null {
+  if (positional.length >= n) return null;
+  console.error(`usage: boundary ${usage}`);
+  return 2;
 }
 
 const argv = process.argv.slice(2);
@@ -97,12 +112,16 @@ async function main(): Promise<number> {
       return 0;
     }
     case 'policy validate': {
+      const bad = need(positional, 1, 'policy validate <policy.json> [--json]');
+      if (bad !== null) return bad;
       const p = readJson(positional[0]) as PolicyFile;
       const errs = validatePolicy(p);
       out(json, { valid: errs.length === 0, errors: errs }, errs.length ? `INVALID:\n- ${errs.join('\n- ')}` : 'policy valid');
       return errs.length ? 2 : 0;
     }
     case 'policy lint': {
+      const bad = need(positional, 1, 'policy lint <policy.json> [--json]');
+      if (bad !== null) return bad;
       const p = readJson(positional[0]) as PolicyFile;
       const f = lintPolicy(p);
       out(json, { findings: f }, f.length ? `findings:\n- ${f.join('\n- ')}` : 'lint clean');
@@ -110,6 +129,8 @@ async function main(): Promise<number> {
     }
     case 'policy test': {
       // policy test <policy> <tests.json>  [{input, expect:{decision}}]
+      const bad = need(positional, 2, 'policy test <policy.json> <tests.json>');
+      if (bad !== null) return bad;
       const p = readJson(positional[0]) as PolicyFile;
       const cases = readJson(positional[1]) as { case: string; input: AgentRequest; expect: { decision: string } }[];
       let fail = 0;
@@ -122,6 +143,8 @@ async function main(): Promise<number> {
       return fail ? 3 : 0;
     }
     case 'policy diff': {
+      const bad = need(positional, 2, 'policy diff <a.json> <b.json> [--json]');
+      if (bad !== null) return bad;
       const a = readJson(positional[0]) as PolicyFile;
       const b = readJson(positional[1]) as PolicyFile;
       const d = diffPolicies(a, b);
@@ -129,6 +152,8 @@ async function main(): Promise<number> {
       return 0;
     }
     case 'trace-policy': {
+      const bad = need(positional, 2, 'trace-policy <policy.json> <request.json> [--json]');
+      if (bad !== null) return bad;
       const policy = readJson(positional[0]) as PolicyFile;
       const req = readJson(positional[1]) as AgentRequest;
       const t = tracePolicy(policy, req);
@@ -138,6 +163,8 @@ async function main(): Promise<number> {
       return e.decision === 'DENY' ? 4 : 0;
     }
     case 'diff-policy': {
+      const bad = need(positional, 2, 'diff-policy <a.json> <b.json> [--json]');
+      if (bad !== null) return bad;
       const a = readJson(positional[0]) as PolicyFile;
       const b = readJson(positional[1]) as PolicyFile;
       const d = diffPolicies(a, b);
@@ -157,10 +184,12 @@ async function main(): Promise<number> {
       if (cmd === 'run') {
         const eng = engineFor(policyPath);
         try {
+          // F31: DEMO honesty — no --rows means built-in demo rows, said out loud.
+          const demoRows = !rows.length;
           const r = eng.execute(req, rows.length ? rows : [
             { id: 1, name: 'Ada', status: 'active', ssn: '000-00-0000', tenant: 'acme' },
           ]);
-          out(json, r, `decision=${r.decision}\neffective_sql=${r.effective_sql}\nreceipt=${r.receipt?.signature.slice(0, 24)}...`);
+          out(json, r, `${demoRows ? '[DEMO rows — pass --rows <file> for real backend data]\n' : ''}decision=${r.decision}\neffective_sql=${r.effective_sql}\nreceipt=${r.receipt?.signature.slice(0, 24)}...`);
           return 0;
         } catch (e) {
           console.error(`DENIED/ERROR: ${(e as Error).message}`);
@@ -173,6 +202,8 @@ async function main(): Promise<number> {
     }
     case 'verify': {
       // verify <receipt.json> --key <pubkey.pem|keys.json>
+      const bad = need(positional, 1, 'verify <receipt.json> --key <pubkey.pem|keys.json> [--json]');
+      if (bad !== null) return bad;
       const r = readJson(positional[0]) as import('../core/types.js').Receipt;
       const keyFile = arg('--key') ?? '.boundary-keys.json';
       const raw = readFileSync(keyFile, 'utf8').trim();
@@ -241,7 +272,9 @@ async function main(): Promise<number> {
         ['request example present', existsSync('examples/demo/request.json')],
         ['policy example validates', (() => { try { return validatePolicy(readJson('examples/demo/policy.json') as PolicyFile).length === 0; } catch { return false; } })()],
         ['keys present or creatable', true],
-        ['no secrets in keys file', (() => { try { const raw = existsSync('.boundary-keys.json') ? readFileSync('.boundary-keys.json', 'utf8') : '{}'; return !/PRIVATE KEY/.test(raw) || raw.includes('PRIVATE KEY'); } catch { return true; } })()],
+        // F14: the old "no secrets" check was a tautology. The file IS a keystore by
+        // design — the real hygiene property is that it stays out of git.
+        ['keys file gitignored (never commit)', (() => { try { const gi = readFileSync('.gitignore', 'utf8'); return gi.split('\n').some((l) => l.trim() === '.boundary-keys.json'); } catch { return false; } })()],
         [`config boundary.json (${configDetail.note})`, configDetail.ok],
       ];
       for (const [n, ok] of checks) console.log(`${ok ? 'OK' : 'FAIL'} ${n}`);
@@ -249,7 +282,7 @@ async function main(): Promise<number> {
       return checks.every(([, ok]) => ok) ? 0 : 6;
     }
     case 'wrap': {
-      console.log('wrap (EXPERIMENTAL v0.2): in-process adapters are production paths for embedded mode.\n- TS: import { enforceMcp } from "./dist/adapters/mcp.js", { enforceHttp } from "./dist/adapters/http.js", { pgNarrow } from "./dist/adapters/postgres.js"\n- sidecar/gateway topology: documented in docs/security/DEPLOYMENT_ASSURANCE.md (packaging = Dockerfile/compose in v0.2)');
+      console.log('wrap (EXPERIMENTAL): embedded adapter integration points (in-process).\n- TS: import { enforceMcp } from "./dist/adapters/mcp.js", { enforceHttp } from "./dist/adapters/http.js", { pgNarrow } from "./dist/adapters/postgres.js"\n- sidecar/gateway packaging is roadmap, NOT provided by this command (see docs/security/DEPLOYMENT_ASSURANCE.md)');
       return 0;
     }
     default: {

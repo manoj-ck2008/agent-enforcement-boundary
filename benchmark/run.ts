@@ -34,7 +34,8 @@ export async function runBenchmark(): Promise<void> {
   const unsigned = { receipt_version: '1' as const, action_id: 'b', principal: 'a', capability: 'c', resource: 'r', operation: 'o', policy_hash: 'h', input_hash: hashValue(1), effective_request_hash: hashValue(2), output_hash: hashValue(3), decision: 'ALLOW' as const, effect_status: 'READ_COMMITTED', timestamp: new Date().toISOString(), expires_at: new Date(Date.now() + 3600_000).toISOString(), runtime_identity: 'bench', kid: 'bench' };
   const receiptLat = await measure(500, () => signReceipt(unsigned, kp.privateKey));
   const eng = new BoundaryEngine({ policy, privateKeyPem: kp.privateKey });
-  const fullLat = await measure(500, () => eng.execute({ ...req, action_id: `bench-${Math.random()}`, purpose: undefined } as never, [{ id: 1, name: 'a', status: 'x', ssn: 's' }]));
+  let benchSeq = 0;
+  const fullLat = await measure(500, () => eng.execute({ ...req, action_id: `bench-${++benchSeq}`, purpose: undefined } as never, [{ id: 1, name: 'a', status: 'x', ssn: 's' }]));
   // large policy: 300 rules, match on last (worst-case scan)
   const bigPolicy: P = {
     policy_version: 'bench-big', rules: [
@@ -48,7 +49,7 @@ export async function runBenchmark(): Promise<void> {
   const bigFilterLat = await measure(200, () => filterRows(bigRows, ['id', 'name', 'status']), 10);
   // concurrency smoke: 50 parallel full-request executions
   const concStart = performance.now();
-  await Promise.all(Array.from({ length: 50 }, (_, i) => Promise.resolve().then(() => eng.execute({ ...req, action_id: `conc-${i}-${Date.now()}` } as never, []))));
+  await Promise.all(Array.from({ length: 50 }, (_, i) => Promise.resolve().then(() => eng.execute({ ...req, action_id: `conc-${i}` } as never, []))));
   const concMs = performance.now() - concStart;
   const mem = process.memoryUsage();
 

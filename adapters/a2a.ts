@@ -13,9 +13,11 @@ export function delegate(
   if (!isAttenuated(child, parent)) {
     throw Errors.policy(`delegation denied: child authority exceeds parent (I3). parent=${parent.id} child=${child.id}`);
   }
-  if (opts?.parentTenant && opts?.childTenant) {
-    checkDelegation(opts.parentTenant, opts.childTenant, opts.trustedWiden);
+  // F13: tenant scoping is mandatory — a missing tenant MUST NOT skip the check.
+  if (opts?.parentTenant === undefined || opts?.childTenant === undefined) {
+    throw Errors.policy('delegation denied: parentTenant and childTenant are required (no implicit same-tenant)');
   }
+  checkDelegation(opts.parentTenant, opts.childTenant, opts.trustedWiden);
   return {
     ...child,
     policy_version: parent.policy_version,

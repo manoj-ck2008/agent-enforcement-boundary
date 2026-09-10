@@ -6,7 +6,9 @@ export { narrowSelect, filterRows, parseSelect } from '../../../core/transform.j
 export { isAttenuated, isTemporallyValid, validateCapability, capabilityHash } from '../../../core/capability.js';
 export { verifyReceipt, signReceipt, generateEd25519, defaultExpiry } from '../../../core/receipts.js';
 export { BoundaryEngine } from '../../../core/engine.js';
-export { checkSsrf } from '../../../adapters/http.js';
+export { checkSsrf, httpToRequest, enforceHttp } from '../../../adapters/http.js';
+export { mcpToRequest, validateMcpCall, filterMcpOutput, enforceMcp } from '../../../adapters/mcp.js';
+export { pgNarrow, pgFilter, pgExplain, validatePgOpts } from '../../../adapters/postgres.js';
 export { delegate, delegatedPrincipal } from '../../../adapters/a2a.js';
 export { makeAuditEvent, redactObject } from '../../../core/audit.js';
 
