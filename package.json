@@ -1,7 +1,7 @@
 {
   "name": "agent-enforcement-boundary",
-  "version": "0.5.0",
-  "description": "Zero-dependency runtime that enforces data-plane authorization, parser-gated SQL narrowing, recursive PII filtering, SSRF protection, and Ed25519 receipts for AI agents.",
+  "version": "1.0.0",
+  "description": "Zero-dependency runtime enforcing data-plane authorization, AST-gated SQL narrowing, dot-path PII filtering, CIDR/DNS SSRF defense, pre-execution idempotency, and hash-chained Ed25519 receipts for AI agents.",
   "license": "Apache-2.0",
   "author": "Manoj Chowdary Kari (AgreliusLabs)",
   "repository": {
@@ -29,22 +29,58 @@
     "./sdk": {
       "types": "./dist/sdk/typescript/src/index.d.ts",
       "import": "./dist/sdk/typescript/src/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/adapters/mcp.d.ts",
+      "import": "./dist/adapters/mcp.js"
+    },
+    "./postgres": {
+      "types": "./dist/adapters/postgres.d.ts",
+      "import": "./dist/adapters/postgres.js"
+    },
+    "./http": {
+      "types": "./dist/adapters/http.d.ts",
+      "import": "./dist/adapters/http.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/adapters/ai-sdk.d.ts",
+      "import": "./dist/adapters/ai-sdk.js"
+    },
+    "./sql": {
+      "types": "./dist/core/sql-ast.d.ts",
+      "import": "./dist/core/sql-ast.js"
     }
   },
   "bin": {
-    "boundary": "./dist/cli/cli.js"
+    "boundary": "./dist/cli/cli.js",
+    "agent-enforcement-boundary": "./dist/cli/cli.js"
   },
   "files": [
-    "dist",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/core/**/*.js",
+    "dist/core/**/*.d.ts",
+    "dist/adapters/**/*.js",
+    "dist/adapters/**/*.d.ts",
+    "dist/sdk/typescript/**/*.js",
+    "dist/sdk/typescript/**/*.d.ts",
+    "dist/cli/**/*.js",
+    "dist/cli/**/*.d.ts",
+    "dist/examples/**/*.js",
+    "dist/examples/**/*.d.ts",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "ARCHITECTURE.md",
+    "SECURITY.md",
+    "CONTEXT.md"
   ],
   "packageManager": "npm@11",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"import('node:fs').then((fs)=>fs.rmSync('dist',{recursive:true,force:true}))\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "demo": "npm run build && node ./dist/examples/live-agent-demo.js",
     "simulate": "node ./dist/cli/cli.js simulate --help",

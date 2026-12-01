@@ -1,115 +1,191 @@
-// AST-aware SELECT narrowing. Rejects anything it cannot prove non-expanding.
+// AST-gated SQL SELECT narrowing and recursive response filtering.
+// Rejects anything it cannot prove non-expanding (fail-closed, I2).
 import { Errors } from './errors.js';
+import {
+  collectExprColumns,
+  parseSelectAst,
+  parseWhereFragmentHasTautology,
+  serializeExpr,
+  serializeSelectAst,
+  type ExprAst,
+  type SelectAst,
+  type SelectColumnItemAst,
+} from './sql-ast.js';
 
-/** Literal tokens that can form tautologies: quoted strings, numbers, TRUE/FALSE/NULL. */
-const LIT = String.raw`(?:'[^']*'|"[^"]*"|\bTRUE\b|\bFALSE\b|\bNULL\b|\d+(?:\.\d+)?)`;
+export { parseSelectAst, serializeSelectAst, type SelectAst };
 
-function normLit(lit: string): string {
-  const t = lit.trim().toUpperCase();
-  if ((t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"'))) {
-    return `Q:${t.slice(1, -1)}`;
-  }
-  return `K:${t}`;
-}
-
-/** True when WHERE contains `OR <literal> = <same literal>` (any literal shape). */
+/** True when a WHERE fragment contains any constant-true or self-comparison tautology. */
 export function hasOrTautology(where: string): boolean {
-  if (!/\bOR\b/i.test(where)) return false;
-  const re = new RegExp(`\\bOR\\b[^;]*?(${LIT})\\s*=\\s*(${LIT})`, 'gi');
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(where)) !== null) {
-    if (normLit(m[1]) === normLit(m[2])) return true;
-  }
-  return false;
+  if (!where || !/\bOR\b/i.test(where)) return false;
+  return parseWhereFragmentHasTautology(where);
 }
 
 export interface ParsedSelect {
   fields: string[] | '*';
   table: string;
   where?: string;
+  orderBy?: string[];
   limit?: number;
+  offset?: number;
+  ast: SelectAst;
 }
 
 export function parseSelect(sql: string): ParsedSelect {
-  if (sql.length > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
-  const m = /^\s*SELECT\s+(.+?)\s+FROM\s+([a-zA-Z_][a-zA-Z0-9_\.]*)\s*(WHERE\s+(.+?))?\s*(LIMIT\s+(\d+))?\s*;?\s*$/is.exec(sql);
-  if (!m) throw Errors.transform(`refusing to transform unparseable SQL (only simple SELECT supported): ${sql.slice(0, 120)}`);
-  const rawFields = m[1].trim();
-  if (/;|--|\/\*/.test(sql.replace(m[0], '')) || /;/.test(rawFields)) {
-    throw Errors.transform('refusing: multiple statements or comments');
-  }
-  // U2: WHERE is restricted passthrough — reject exfiltration/smuggling constructs.
-  // Tenant AND does NOT neutralize UNION/JOIN/subquery exfil, so DENY them outright.
-  const upper = sql.toUpperCase();
-  const forbidden: [RegExp, string][] = [
-    [/\bUNION\b/i, 'UNION'],
-    [/\bJOIN\b/i, 'JOIN'],
-    [/\(\s*SELECT\b/i, 'sub-SELECT'],
-    [/\bINTO\s+(OUTFILE|DUMPFILE)\b/i, 'INTO OUTFILE'],
-    [/\bLOAD_FILE\s*\(/i, 'LOAD_FILE()'],
-    [/--/, 'inline comment --'],
-    [/\/\*/, 'block comment'],
-    [/\bpg_sleep\s*\(/i, 'pg_sleep()'],
-    [/\bCOPY\s+(TO|FROM)\b/i, 'COPY TO/FROM'],
-    [/\bEXEC(UTE)?\b/i, 'EXEC'],
-  ];
-  for (const [re, label] of forbidden) {
-    if (re.test(sql) || re.test(upper)) throw Errors.transform(`refusing: forbidden construct ${label} (fail-closed, I2)`);
-  }
-  const where = m[4]?.trim() ?? '';
-  // F07: reject tautological comparisons after OR — any literal=literal shape
-  // (1=1, 'a'='a', 2=2, TRUE=TRUE), not just 1=1. Tenant AND still applies, but
-  // tautologies signal exfiltration intent → deny for forensic clarity.
-  if (hasOrTautology(where)) {
-    throw Errors.transform('refusing: OR-tautology in WHERE (fail-closed)');
-  }
-  const fields = rawFields === '*' ? '*' : rawFields.split(',').map((f) => f.trim()).filter(Boolean);
-  if (fields !== '*' && fields.some((f) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(f))) {
-    throw Errors.transform(`refusing: non-simple field expression (possible injection): ${rawFields}`);
-  }
-  if (m[2].includes('.') && m[2].split('.').some((p) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(p))) {
-    throw Errors.transform(`refusing: unsafe table reference: ${m[2]}`);
-  }
-  return { fields, table: m[2], where: m[4]?.trim(), limit: m[6] ? Number(m[6]) : undefined };
+  const ast = parseSelectAst(sql);
+  const fields = ast.columns === '*' ? '*' : ast.columns.map((c) => c.column);
+  const table = ast.from.schema ? `${ast.from.schema}.${ast.from.table}` : ast.from.table;
+  const where = ast.where ? serializeExpr(ast.where) : undefined;
+  const orderBy = ast.orderBy.length > 0 ? ast.orderBy.map((o) => `${o.column} ${o.direction}`) : undefined;
+  return {
+    fields,
+    table,
+    ...(where !== undefined ? { where } : {}),
+    ...(orderBy !== undefined ? { orderBy } : {}),
+    ...(ast.limit !== undefined ? { limit: ast.limit } : {}),
+    ...(ast.offset !== undefined ? { offset: ast.offset } : {}),
+    ast,
+  };
 }
 
 export interface NarrowOpts {
   allowed_fields: string[];
+  allowed_filter_fields?: string[];
+  denied_fields?: string[];
+  allowed_tables?: string[];
   max_rows: number;
   tenant_field?: string;
   tenant_value?: string;
 }
 
-/** Non-expanding narrowing (I2): selected fields ⊆ allowed, limit ≤ max, tenant predicate ANDed. */
+/** Non-expanding AST narrowing (I2): selected fields ⊆ allowed, limit ≤ max, tenant predicate ANDed. */
 export function narrowSelect(sql: string, opts: NarrowOpts): { effective_sql: string; removed_fields: string[] } {
-  const p = parseSelect(sql);
-  const allowed = new Set(opts.allowed_fields);
-  let fields: string[];
-  let removed: string[] = [];
-  if (p.fields === '*') {
-    fields = [...opts.allowed_fields];
-    removed = ['*'];
+  const ast = parseSelectAst(sql);
+
+  if (opts.allowed_tables !== undefined) {
+    const allowedTables = new Set(opts.allowed_tables.map((t) => t.toLowerCase()));
+    const rawTable = ast.from.table.toLowerCase();
+    const schemaLower = ast.from.schema?.toLowerCase();
+    const qualifiedTable = schemaLower ? `${schemaLower}.${rawTable}` : rawTable;
+    const permitted = schemaLower
+      ? allowedTables.has(qualifiedTable) || (schemaLower === 'public' && allowedTables.has(rawTable))
+      : allowedTables.has(rawTable);
+    if (!permitted) {
+      throw Errors.transform(`refusing: table '${ast.from.schema ? `${ast.from.schema}.${ast.from.table}` : ast.from.table}' not in allowed_tables`);
+    }
+  }
+
+  const allowedCols = new Set(opts.allowed_fields.map((f) => f.split('.')[0].toLowerCase()));
+  const deniedCols = new Set((opts.denied_fields ?? []).map((f) => f.toLowerCase()));
+
+  if (opts.allowed_filter_fields !== undefined || deniedCols.size > 0) {
+    const permittedFilter = new Set([
+      ...allowedCols,
+      ...(opts.allowed_filter_fields ?? []).map((f) => f.toLowerCase()),
+      ...(opts.tenant_field ? [opts.tenant_field.toLowerCase()] : []),
+    ]);
+
+    if (ast.where) {
+      for (const col of collectExprColumns(ast.where)) {
+        const lowerCol = col.toLowerCase();
+        if (deniedCols.has(lowerCol)) {
+          throw Errors.transform(`refusing: WHERE references denied column '${col}' (side-channel guard)`);
+        }
+        if (opts.allowed_filter_fields !== undefined && !permittedFilter.has(lowerCol)) {
+          throw Errors.transform(`refusing: WHERE references unauthorized filter column '${col}' (side-channel guard)`);
+        }
+      }
+    }
+
+    for (const o of ast.orderBy) {
+      const lowerCol = o.column.toLowerCase();
+      if (deniedCols.has(lowerCol)) {
+        throw Errors.transform(`refusing: ORDER BY references denied column '${o.column}' (side-channel guard)`);
+      }
+      if (opts.allowed_filter_fields !== undefined && !permittedFilter.has(lowerCol)) {
+        throw Errors.transform(`refusing: ORDER BY references unauthorized sort column '${o.column}' (side-channel guard)`);
+      }
+    }
+  }
+
+  let keptColumns: SelectColumnItemAst[];
+  const removed: string[] = [];
+
+  if (ast.columns === '*') {
+    const seenLower = new Set<string>();
+    const projectedNames: string[] = [];
+    for (const f of opts.allowed_fields) {
+      const colName = f.split('.')[0];
+      const lower = colName.toLowerCase();
+      if (!seenLower.has(lower) && !deniedCols.has(lower)) {
+        seenLower.add(lower);
+        projectedNames.push(colName);
+      }
+    }
+    if (projectedNames.length === 0) {
+      throw Errors.transform('DENY: no allowed fields remain for SELECT *');
+    }
+    const tableQual = ast.from.alias;
+    keptColumns = projectedNames.map((col) => (tableQual ? { table: tableQual, column: col } : { column: col }));
+    removed.push('*');
   } else {
-    removed = (p.fields as string[]).filter((f) => !allowed.has(f));
-    fields = (p.fields as string[]).filter((f) => allowed.has(f));
-    if (fields.length === 0) throw Errors.transform(`DENY: no allowed fields remain (requested ${(p.fields as string[]).join(',')})`);
+    keptColumns = [];
+    for (const c of ast.columns) {
+      const lower = c.column.toLowerCase();
+      if (deniedCols.has(lower) || !allowedCols.has(lower)) {
+        removed.push(c.column);
+      } else {
+        keptColumns.push(c);
+      }
+    }
+    if (keptColumns.length === 0) {
+      throw Errors.transform(`DENY: no allowed fields remain (requested ${ast.columns.map((c) => c.column).join(',')})`);
+    }
   }
-  const limit = Math.min(p.limit ?? opts.max_rows, opts.max_rows);
-  let where = p.where ?? '';
+
+  const limit = Math.min(ast.limit ?? opts.max_rows, opts.max_rows);
+
+  let effectiveWhere: ExprAst | undefined = ast.where;
   if (opts.tenant_field && opts.tenant_value) {
-    const pred = `${opts.tenant_field} = '${opts.tenant_value.replace(/'/g, "''")}'`;
-    where = where ? `(${where}) AND ${pred}` : pred;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.tenant_field)) {
+      throw Errors.transform(`refusing: invalid tenant_field '${opts.tenant_field}'`);
+    }
+    const tenantPredicate: ExprAst = {
+      kind: 'cmp',
+      op: '=',
+      left: ast.from.alias
+        ? { kind: 'column', table: ast.from.alias, column: opts.tenant_field }
+        : { kind: 'column', column: opts.tenant_field },
+      right: { kind: 'literal', valueType: 'string', value: opts.tenant_value },
+    };
+    effectiveWhere = effectiveWhere
+      ? { kind: 'and', left: { kind: 'paren', expr: effectiveWhere }, right: tenantPredicate }
+      : tenantPredicate;
   }
-  const effective = `SELECT ${fields.join(', ')} FROM ${p.table}${where ? ` WHERE ${where}` : ''} LIMIT ${limit}`;
-  return { effective_sql: effective, removed_fields: removed };
+
+  const narrowedAst: SelectAst = {
+    distinct: ast.distinct,
+    columns: keptColumns,
+    from: ast.from,
+    where: effectiveWhere,
+    orderBy: ast.orderBy,
+    limit,
+    offset: ast.offset,
+  };
+
+  return {
+    effective_sql: serializeSelectAst(narrowedAst),
+    removed_fields: removed,
+  };
 }
 
-/** Response filtering (recursive, fail-closed): the allowlist applies at EVERY object
- * depth, arrays are mapped element-wise. Disallowed keys are stripped wherever they
- * appear (nested object / array-of-objects / metadata leaks). Subtrees deeper than
- * MAX_FILTER_DEPTH are stripped (DoS guard against hostile nesting). Primitives pass.
- * `removed` collects stripped paths (`key` or `parent.child`) for audit. */
+export interface FilterRowsOpts {
+  /** Fields or dot-paths to replace with `mask_value` (`[REDACTED]` by default) instead of omitting. */
+  mask_fields?: string[];
+  mask_value?: string;
+}
+
 const MAX_FILTER_DEPTH = 32;
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
@@ -117,38 +193,143 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function filterValue(v: unknown, allowed: Set<string>, removed: Set<string>, path: string, depth: number): unknown {
+interface CompiledAllowlist {
+  hasDotPaths: boolean;
+  bareSet: Set<string>;
+  exactPaths: Set<string>;
+  containerPrefixes: Set<string>;
+  wildcardPrefixes: string[];
+  maskExact: Set<string>;
+  maskBare: Set<string>;
+  maskValue: string;
+}
+
+function compileAllowlist(allowed_fields: string[], opts?: FilterRowsOpts): CompiledAllowlist {
+  const bareSet = new Set<string>();
+  const exactPaths = new Set<string>();
+  const containerPrefixes = new Set<string>();
+  const wildcardPrefixes: string[] = [];
+  let hasDotPaths = false;
+
+  for (const raw of allowed_fields) {
+    const clean = raw.replace(/\[\]/g, '');
+    if (clean.includes('.')) {
+      hasDotPaths = true;
+      if (clean.endsWith('.*')) {
+        const base = clean.slice(0, -2);
+        wildcardPrefixes.push(base);
+        const parts = base.split('.');
+        for (let i = 1; i <= parts.length; i++) {
+          containerPrefixes.add(parts.slice(0, i).join('.'));
+        }
+      } else {
+        exactPaths.add(clean);
+        const parts = clean.split('.');
+        for (let i = 1; i < parts.length; i++) {
+          containerPrefixes.add(parts.slice(0, i).join('.'));
+        }
+      }
+    } else {
+      bareSet.add(clean);
+    }
+  }
+
+  const maskExact = new Set<string>();
+  const maskBare = new Set<string>();
+  for (const m of opts?.mask_fields ?? []) {
+    const clean = m.replace(/\[\]/g, '');
+    if (clean.includes('.')) maskExact.add(clean);
+    else maskBare.add(clean);
+  }
+
+  return {
+    hasDotPaths,
+    bareSet,
+    exactPaths,
+    containerPrefixes,
+    wildcardPrefixes,
+    maskExact,
+    maskBare,
+    maskValue: opts?.mask_value ?? '[REDACTED]',
+  };
+}
+
+function containsObjectsDeep(arr: unknown[]): boolean {
+  for (const item of arr) {
+    if (isPlainObject(item)) return true;
+    if (Array.isArray(item) && containsObjectsDeep(item)) return true;
+  }
+  return false;
+}
+
+function isPathAllowed(
+  path: string,
+  key: string,
+  depth: number,
+  isContainerValue: boolean,
+  cfg: CompiledAllowlist,
+): boolean {
+  if (!cfg.hasDotPaths) {
+    return cfg.bareSet.has(key);
+  }
+  if (cfg.exactPaths.has(path)) return true;
+  if (depth === 0 && cfg.bareSet.has(key)) return true;
+  for (const wp of cfg.wildcardPrefixes) {
+    if (path === wp || path.startsWith(`${wp}.`)) return true;
+  }
+  if (isContainerValue && cfg.containerPrefixes.has(path)) return true;
+  return false;
+}
+
+function filterValue(v: unknown, cfg: CompiledAllowlist, removed: Set<string>, path: string, depth: number): unknown {
   if (Array.isArray(v)) {
-    return v.map((e) => filterValue(e, allowed, removed, path, depth));
+    return v.map((e) => filterValue(e, cfg, removed, path, depth));
   }
   if (!isPlainObject(v)) return v;
   if (depth >= MAX_FILTER_DEPTH) {
     removed.add(path || '(root)');
-    return undefined; // stripped: over-deep subtree MUST NOT cross (fail-closed)
+    return undefined;
   }
-  const o: Record<string, unknown> = {};
+
+  const out: Record<string, unknown> = {};
   for (const [k, val] of Object.entries(v)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k)) {
+      removed.add(path ? `${path}.${k}` : k);
+      continue;
+    }
     const p = path ? `${path}.${k}` : k;
-    if (!allowed.has(k)) {
+    const isContainer = isPlainObject(val) || (Array.isArray(val) && containsObjectsDeep(val));
+
+    if (!isPathAllowed(p, k, depth, isContainer, cfg)) {
       removed.add(p);
       continue;
     }
-    const fv = filterValue(val, allowed, removed, p, depth + 1);
-    if (fv !== undefined) o[k] = fv;
+
+    if (cfg.maskExact.has(p) || cfg.maskBare.has(k)) {
+      out[k] = cfg.maskValue;
+      continue;
+    }
+
+    const fv = filterValue(val, cfg, removed, p, depth + 1);
+    if (fv !== undefined) out[k] = fv;
     else removed.add(p);
   }
-  return o;
+  return out;
 }
 
-export function filterRows(rows: Record<string, unknown>[], allowed_fields: string[]): { filtered: Record<string, unknown>[]; removed: string[] } {
-  const allowed = new Set(allowed_fields);
+export function filterRows(
+  rows: Record<string, unknown>[],
+  allowed_fields: string[],
+  opts?: FilterRowsOpts,
+): { filtered: Record<string, unknown>[]; removed: string[] } {
+  const cfg = compileAllowlist(allowed_fields, opts);
   const removedSet = new Set<string>();
   const filtered = rows.map((r) => {
     if (!isPlainObject(r)) {
       removedSet.add('(non-object-row)');
       return {};
     }
-    return filterValue(r, allowed, removedSet, '', 0) as Record<string, unknown>;
+    return filterValue(r, cfg, removedSet, '', 0) as Record<string, unknown>;
   });
   return { filtered, removed: [...removedSet] };
 }

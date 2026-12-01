@@ -1,21 +1,33 @@
 # Changelog
 
-## 0.4.0 (2026-09-10) — P0 enforcement integrity (DEEP_DIVE_AUDIT_V04 F01–F31)
+## 1.0.0 (2026-12-01)
 
-Fixed Critical: temporal-widening gate, attenuation closure (resource/operation/scope/rate), SSRF literal-loopback forms, row-label trust (session = max(request, rows)), on_error fail-open neutralized (null-capability DENY). Fixed High: explicit egress allowlists, generalized OR-tautology detector, CANCELLED whitelist + RECEIVED→INVALID, classification allowlist (INVALID + audit), MCP content-hash idempotency + tenant/purpose validation, mandatory A2A tenants, doctor/CLI honesty + usage exit-2, TS adapter exports, conformance error-code assertion, per-transition audit events. Plus: strict receipt expiry, explicit rule.effects, strict policy shapes, credential-header deny, deterministic bench IDs, 6 stub specs → normative, staleness sweep, full Apache-2.0 LICENSE. Validation: 76/76 tests, 19/19 conformance, bench gate PASS.
+Production-hardened v1.0 release (0 runtime dependencies) replacing regex/prototype shortcuts with an AST parser, CIDR/DNS SSRF defense, pre-execution idempotency, cryptographic human approvals, hash-chained receipts, structural ecosystem adapters, and a Python Core SDK (beta).
 
-## 0.3.0 (2026-09-10) — depth + durability tranche
+### Added
+- **Zero-dependency SQL AST engine (`core/sql-ast.ts`):** Hand-written lexer, recursive-descent `simple-select-v2` parser, three-valued tautology/constant prover (`evalExprTruth`, covering qualifier-mismatches, negated irreflexive comparisons, reflexive `BETWEEN`, and complementary comparison disjuncts such as `id = 1 OR id != 1`, `id < 5 OR id >= 5`, `LIKE`/`NOT LIKE` including flipped operands), case-insensitive identifier matching, `allowed_tables`, blind side-channel column guard (`allowed_filter_fields`, `denied_fields`), configurable `tenant_field`/`tenant_mode`, and canonical AST serializer.
+- **Dot-path recursive filter & masking (`core/transform.ts`):** Exact dot-paths (`profile.name`, `orders.total`), subtree wildcards (`profile.*`), deterministic field masking (`mask_fields`), and `__proto__`/`constructor`/`prototype` stripping.
+- **Hardened CIDR, DNS-rebinding & redirect SSRF gate (`core/net.ts`, `adapters/http.ts`):** Full 32-bit IPv4 and 128-bit IPv6 parsing (`[::ffff:127.0.0.1]`, `[fe80::1]`, `[fd00::1]`, 6to4 `2002::/16`, NAT64 `64:ff9b::/96`, trailing-dot FQDNs, ECS `169.254.170.2`, CGNAT `100.64.0.0/10`), post-authorization `node:dns/promises` lookup guard (`resolveAndCheckSsrf`), `redirect: 'manual'` default with per-hop re-validation, and fail-closed default HTTP egress allowlist enforcement.
+- **Pre-execution Effect Ledger & `BoundaryStore` (`core/effects.ts`, `core/store.ts`, `core/engine.ts`):** Reserves write effects and binds payload fingerprints *before* calling wrapped executors; serves cached filtered outputs (`replayed: true`) and fresh `Response` clones on matching retries, rejects payload-mutated key reuse, blocks concurrent in-flight duplicates without corrupting active holders, and persists effects, consumed approval nonces, and receipt chain heads via `JsonFileBoundaryStore`.
+- **Policy Predicates, Linear Glob & MCP Guard (`core/policy.ts`, `adapters/mcp.ts`):** Added `resource`, `when.tenant`, `when.args` predicates (`gt`, `gte`, `lt`, `lte`, `eq`, `ne`, `in`), linear `O(n+m)` ReDoS-free `matchGlob` (`billing.*`), explicit-opt-in write idempotency, MCP mask-only enforcement (`mask_fields` without `allowed_fields`), embedded `content[].resource.text` JSON filtering/masking, and fail-closed `nonJsonTextPolicy` denial for plain text, `resource.blob`, and non-text blocks (`image`, `audio`).
+- **Fail-Closed Capability Attenuation (`core/capability.ts`):** Enforces independent `not_before`/`not_after` bounds (rejecting unparseable timestamps and `cb > ca`), `purpose.id` equality, `parent.resource.scope` exact-key preservation, case-insensitive `denied_fields`/`mask_fields` supersets, and bounded `allowed_filter_fields` subsets.
+- **Cryptographic Human Approval Tokens (`core/approval.ts`):** Ed25519-signed, single-use, time-bounded `ApprovalToken` bound to exact `input_hash` and `policy_hash`.
+- **Receipt Hash-Chains & Quiet Telemetry (`core/receipts.ts`, `core/logger.ts`):** Receipts carry `sequence` and `prev_receipt_hash` verifiable via `verifyReceiptChain`; `createBoundary()` defaults to `logLevel: 'silent'` with structured `onAuditEvent` callbacks.
+- **Structural Ecosystem Adapters:** `createMcpToolGuard` (`adapters/mcp.ts`), `guardPgPool` (`adapters/postgres.ts`), `guardToolMap` / `boundary.guardTools` (`adapters/ai-sdk.ts`), and subpath exports (`./mcp`, `./postgres`, `./http`, `./ai-sdk`, `./sql`).
+- **Python Core SDK (beta) (`sdk/python/`):** `pyproject.toml`, recursive-descent `sql_ast.py` (with complementary comparison tautology closure), `ipaddress` CIDR `check_ssrf`, dot-path `filter_rows`, fail-closed `is_attenuated`, and `Boundary` runtime (`guard_tool`, `guard_query`, `guard_fetch` with HMAC-SHA256 receipts), verified by 8 unit tests (`test_boundary_sdk.py`) and built-in selftests.
+- **72-Vector L0-L7 Conformance & 143-Test Verification (`conformance/run.ts`, `tests/`):** 143 TypeScript tests across 39 suites plus 72/72 L0-L7 conformance vectors covering authz/ReDoS globs, SQL AST/side-channels/table escapes/complementary tautologies, dot-path & MCP resource filtering, IPv4/IPv6/6to4/DNS/redirect SSRF, delegation attenuation drops, pre-exec effects, approvals, and receipt chains.
 
-Added: recursive response filtering (allowlist at every depth, arrays mapped, >32-deep stripped, `removed` paths); atomic effect-ledger snapshots (`save/loadLedgerFromFile`, engine `effectSnapshotPath`, `listUncommitted` recovery candidates); `core/config.ts` schema validation (field/problem/expected/correction) + `doctor` config check; conformance L2-04/L2-05 nested/array leak cases (18 total); bench large-policy (300 rules) + large-response (2000 rows) dims; Python `filter_rows` recursive parity; specs (`transformation` v0.3, `effect-lifecycle` v0.3).
+### Removed
+- Consolidated 24 stub markdown/placeholder files (`rfcs/`, `console/`, `spec/`, micro-ADRs) into `CONTEXT.md`, `ARCHITECTURE.md`, `SECURITY.md`, and `CONTRIBUTING.md`.
 
-Changed: LIMITATIONS nested/array leaks → Guaranteed; ledger VOLATILE → snapshot-assisted (still not full durability without a snapshot path).
+## 0.4.0 (2026-09-10)
+- P0 enforcement integrity closure (attenuation closure, SSRF literals, row-label trust, null-cap DENY, strict receipt expiry).
 
-## 0.2.0 (2026-09-10) — hardening pass (ADR-0005)
+## 0.3.0 (2026-09-10)
+- Recursive response filtering, atomic effect snapshots, config schema validation.
 
-Added: `RECOVERY_REQUIRED` + `UNKNOWN` states + invariant table + persistence classes; 14-check policy linter; `policy diff` / `trace-policy` / `diff-policy`; real `replay` effectively-once proof; per-command `--help`; full `doctor`; receipt `expires_at` (24h) + enforcement; identity validation; capability temporal/purpose attenuation; declassification model; `core/audit.ts` + `core/logger.ts` + `core/policy-provider.ts`; TS SDK real surface + Python SDK parity + contract tests; attack corpus 4→16 cases (L0–L6); bench-v0.2 (filter/full/concurrency/mem) + methodology + regression gate; Dockerfile/compose; expanded CI; 12 new docs (audit, dialect, assurance, limitations, IR, methodology, competitive, readiness, security/bench/conformance reports).
+## 0.2.0 (2026-09-10)
+- Hardening pass, 14-check policy linter, attack corpus L0-L6.
 
-Fixed (U1–U7): approval fail-closed; UNION/JOIN/subquery/tautology DENY; egress deny-by-default; UUIDs + 64KB bounds + tool-name allowlist; identity injection; receipt expiry; stub honesty (`wrap`/console).
-
-Security: 36/36 tests, 16/16 conformance (v0.2 counts; see 0.4.0 entry for current), Python selftest, bench gate PASS (win32). See SECURITY_REVIEW.md, RELEASE_READINESS.md (evaluation-ready, NOT release-ready).
-
-## 0.1.0 — initial enforcement primitive (state machine, policy, narrowing, receipts, adapters, CLI, bench, conformance, docs).
+## 0.1.0 (2026-09-10)
+- Initial enforcement primitive.

@@ -52,7 +52,7 @@ describe('hardening U2 WHERE smuggling', () => {
   });
   it('legit WHERE passes + tenant ANDed', () => {
     const r = narrowSelect("SELECT id FROM customers WHERE status='active';", { allowed_fields: ['id'], max_rows: 5, tenant_field: 'tenant', tenant_value: 'acme' });
-    assert.ok(r.effective_sql.includes("status='active'") && r.effective_sql.includes("tenant = 'acme'"));
+    assert.ok(/status\s*=\s*'active'/.test(r.effective_sql) && r.effective_sql.includes("tenant = 'acme'"));
   });
 });
 

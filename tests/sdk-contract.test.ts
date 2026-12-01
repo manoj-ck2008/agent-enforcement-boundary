@@ -10,9 +10,17 @@ describe('sdk contract', () => {
     assert.equal(evaluate(pol, { action_id: '2', principal: { type: 'agent', id: 'x' }, resource: 'c', operation: 'customer.search' }).decision, 'DENY');
   });
   it('narrow + filter parity', () => {
-    const r = narrowSelect('SELECT * FROM customers;', { allowed_fields: ['id'], max_rows: 5 });
-    assert.ok(r.effective_sql.startsWith('SELECT id'));
-    assert.deepEqual(filterRows([{ id: 1, ssn: 'x' }], ['id']).filtered, [{ id: 1 }]);
+    const r = narrowSelect('SELECT * FROM customers WHERE id = 1 ORDER BY id DESC;', {
+      allowed_fields: ['id'],
+      max_rows: 5,
+      tenant_field: 'tenant',
+      tenant_value: 'acme',
+    });
+    assert.equal(r.effective_sql, "SELECT id FROM customers WHERE (id = 1) AND tenant = 'acme' ORDER BY id DESC LIMIT 5");
+    assert.deepEqual(
+      filterRows([{ id: 1, profile: { name: 'a', ssn: 'x' }, internal: { name: 'b' } }], ['id', 'profile.name']).filtered,
+      [{ id: 1, profile: { name: 'a' } }],
+    );
   });
   it('attenuation parity', () => {
     const parent = { capability_version: '1' as const, id: 'p', principal: { type: 'a', id: 'a' }, resource: { type: 'c' }, operation: { type: 'q' }, constraints: { allowed_fields: ['id', 'name'], max_rows: 10 }, effects: { type: 'READ' as const } };

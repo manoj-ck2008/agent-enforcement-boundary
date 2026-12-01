@@ -2,7 +2,8 @@
 // All lines go to STDERR: stdout is reserved for command output (--json stays parseable).
 import { redactObject } from './audit.js';
 
-export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent';
+
 export interface LogFields {
   requestId?: string;
   traceId?: string;
@@ -11,11 +12,16 @@ export interface LogFields {
   [k: string]: unknown;
 }
 
-const LEVEL_RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const MIN_LEVEL: LogLevel = (process.env.BOUNDARY_LOG_LEVEL as LogLevel) || 'info';
+const LEVEL_RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
 
-export function log(level: LogLevel, fields: LogFields): void {
-  if (LEVEL_RANK[level] < LEVEL_RANK[MIN_LEVEL]) return;
+function resolveDefaultLevel(): LogLevel {
+  const env = process.env.BOUNDARY_LOG_LEVEL as LogLevel | undefined;
+  return env && env in LEVEL_RANK ? env : 'info';
+}
+
+export function log(level: Exclude<LogLevel, 'silent'>, fields: LogFields, minLevel?: LogLevel): void {
+  const threshold = minLevel && minLevel in LEVEL_RANK ? minLevel : resolveDefaultLevel();
+  if (LEVEL_RANK[level] < LEVEL_RANK[threshold]) return;
   const { requestId, traceId, component, event, ...rest } = fields;
   const safe = redactObject(rest as Record<string, unknown>);
   const line = {
@@ -27,13 +33,23 @@ export function log(level: LogLevel, fields: LogFields): void {
     event,
     ...safe,
   };
-  const out = JSON.stringify(line);
-  console.error(out);
+  console.error(JSON.stringify(line));
 }
 
-export const logger = {
-  debug: (f: LogFields) => log('debug', f),
-  info: (f: LogFields) => log('info', f),
-  warn: (f: LogFields) => log('warn', f),
-  error: (f: LogFields) => log('error', f),
-};
+export interface Logger {
+  debug: (f: LogFields) => void;
+  info: (f: LogFields) => void;
+  warn: (f: LogFields) => void;
+  error: (f: LogFields) => void;
+}
+
+export function createLogger(minLevel?: LogLevel): Logger {
+  return {
+    debug: (f: LogFields) => log('debug', f, minLevel),
+    info: (f: LogFields) => log('info', f, minLevel),
+    warn: (f: LogFields) => log('warn', f, minLevel),
+    error: (f: LogFields) => log('error', f, minLevel),
+  };
+}
+
+export const logger: Logger = createLogger();

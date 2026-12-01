@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AgentRequest, Capability, Decision, EffectType, Evaluation, PolicyFile, PolicyRule } from './types.js';
+import type { AgentRequest, ArgPredicate, Capability, Decision, EffectType, Evaluation, PolicyFile, PolicyRule } from './types.js';
 import { canonicalize, sha256Hex } from './capability.js';
 import { lte } from './classification.js';
 
@@ -7,12 +7,84 @@ export function policyHash(p: PolicyFile): string {
   return sha256Hex(canonicalize(p));
 }
 
+/** Linear two-pointer `*` wildcard matcher with zero backtracking (ReDoS-immune). */
+export function matchGlob(pattern: string, value: string): boolean {
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return pattern === value;
+  let pi = 0;
+  let vi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (vi < value.length) {
+    if (pi < pattern.length && pattern[pi] === value[vi]) {
+      pi++;
+      vi++;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = vi;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      vi = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi++;
+  }
+  return pi === pattern.length;
+}
+
+function getArgPath(args: Record<string, unknown> | undefined, path: string): unknown {
+  if (!args) return undefined;
+  let cur: unknown = args;
+  for (const part of path.split('.')) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function toComparableNumber(val: unknown, coerceNumericStrings: boolean): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (coerceNumericStrings && typeof val === 'string' && /^-?\d+(\.\d+)?$/.test(val.trim())) {
+    const n = Number(val.trim());
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function matchArgPredicate(val: unknown, pred: ArgPredicate, isForbidRule: boolean): boolean {
+  if (pred === null || typeof pred !== 'object' || Array.isArray(pred)) {
+    return val === pred;
+  }
+  if (pred.eq !== undefined && val !== pred.eq) return false;
+  if (pred.ne !== undefined && val === pred.ne) return false;
+  if (pred.in !== undefined && !pred.in.includes(val)) return false;
+  const num = toComparableNumber(val, isForbidRule);
+  if (pred.gt !== undefined && (num === null || !(num > pred.gt))) return false;
+  if (pred.gte !== undefined && (num === null || !(num >= pred.gte))) return false;
+  if (pred.lt !== undefined && (num === null || !(num < pred.lt))) return false;
+  if (pred.lte !== undefined && (num === null || !(num <= pred.lte))) return false;
+  return true;
+}
+
 function ruleMatches(rule: PolicyRule, req: AgentRequest): boolean {
-  if (rule.principal && rule.principal !== '*' && rule.principal !== req.principal.id) return false;
-  if (rule.operation && rule.operation !== '*' && rule.operation !== req.operation) return false;
+  if (rule.principal && !matchGlob(rule.principal, req.principal.id)) return false;
+  if (rule.resource && !matchGlob(rule.resource, req.resource)) return false;
+  if (rule.operation && !matchGlob(rule.operation, req.operation)) return false;
   if (rule.when?.purpose && rule.when.purpose !== req.purpose) return false;
+  if (rule.when?.tenant && rule.when.tenant !== (req.principal.tenant ?? 'default')) return false;
   if (rule.when?.classification_lte && req.classification) {
     if (!lte(req.classification, rule.when.classification_lte)) return false;
+  }
+  if (rule.when?.args) {
+    for (const [k, pred] of Object.entries(rule.when.args)) {
+      if (!matchArgPredicate(getArgPath(req.args, k), pred, !rule.permit)) return false;
+    }
   }
   return true;
 }
@@ -36,6 +108,12 @@ function buildCapability(rule: PolicyRule, req: AgentRequest, hash: string): Cap
     constraints: {
       max_rows: rule.transform?.max_rows,
       allowed_fields: rule.transform?.allowed_fields,
+      allowed_filter_fields: rule.transform?.allowed_filter_fields,
+      denied_fields: rule.transform?.denied_fields,
+      allowed_tables: rule.transform?.allowed_tables,
+      tenant_field: rule.transform?.tenant_field,
+      tenant_mode: rule.transform?.tenant_mode,
+      mask_fields: rule.transform?.mask_fields,
     },
     data_policy: { maximum_classification: rule.when?.classification_lte ?? 'INTERNAL' },
     egress: { allowed_destinations: rule.egress?.allowed_destinations ? [...rule.egress.allowed_destinations] : undefined },
@@ -110,9 +188,21 @@ export function validatePolicy(p: PolicyFile): string[] {
     if (ids.has(r.id)) errs.push(`duplicate rule id ${r.id}`);
     ids.add(r.id);
     if (typeof r.permit !== 'boolean') errs.push(`rule ${r.id}: permit MUST be boolean`);
-    for (const f of ['principal', 'operation'] as const) {
+    for (const f of ['principal', 'resource', 'operation'] as const) {
       if (r[f] !== undefined && (typeof r[f] !== 'string' || (r[f] as string).length === 0)) {
         errs.push(`rule ${r.id}: ${f} MUST be a non-empty string when present`);
+      }
+    }
+    if (r.when !== undefined) {
+      if (r.when === null || typeof r.when !== 'object' || Array.isArray(r.when)) {
+        errs.push(`rule ${r.id}: when MUST be an object`);
+      } else {
+        if (r.when.tenant !== undefined && (typeof r.when.tenant !== 'string' || r.when.tenant.length === 0)) {
+          errs.push(`rule ${r.id}: when.tenant MUST be a non-empty string`);
+        }
+        if (r.when.args !== undefined && (r.when.args === null || typeof r.when.args !== 'object' || Array.isArray(r.when.args))) {
+          errs.push(`rule ${r.id}: when.args MUST be an object`);
+        }
       }
     }
     if (r.transform !== undefined) {
@@ -124,6 +214,17 @@ export function validatePolicy(p: PolicyFile): string[] {
         }
         if (t.allowed_fields !== undefined && (!Array.isArray(t.allowed_fields) || (t.allowed_fields as unknown[]).some((f) => typeof f !== 'string' || f.length === 0))) {
           errs.push(`rule ${r.id}: transform.allowed_fields MUST be non-empty strings`);
+        }
+        for (const listKey of ['allowed_filter_fields', 'denied_fields', 'allowed_tables', 'mask_fields'] as const) {
+          if (t[listKey] !== undefined && (!Array.isArray(t[listKey]) || (t[listKey] as unknown[]).some((f) => typeof f !== 'string' || f.length === 0))) {
+            errs.push(`rule ${r.id}: transform.${listKey} MUST be non-empty strings`);
+          }
+        }
+        if (t.tenant_field !== undefined && typeof t.tenant_field !== 'string') {
+          errs.push(`rule ${r.id}: transform.tenant_field MUST be a string`);
+        }
+        if (t.tenant_mode !== undefined && t.tenant_mode !== 'enforce' && t.tenant_mode !== 'none') {
+          errs.push(`rule ${r.id}: transform.tenant_mode MUST be enforce|none`);
         }
       }
     }
@@ -185,7 +286,7 @@ export function lintPolicy(p: PolicyFile): string[] {
   // unreachable/shadowed: identical scope seen before
   const seen = new Set<string>();
   for (const r of p.rules) {
-    const key = `${r.principal}|${r.operation}|${r.when?.purpose}|${r.permit}`;
+    const key = `${r.principal}|${r.resource}|${r.operation}|${r.when?.purpose}|${r.when?.tenant}|${canonicalize(r.when?.args ?? null)}|${r.permit}`;
     if (seen.has(key)) findings.push(`WARN: rule ${r.id} may be unreachable/shadowed (same scope seen before)`);
     seen.add(key);
   }

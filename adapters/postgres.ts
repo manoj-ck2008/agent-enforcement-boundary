@@ -1,10 +1,37 @@
 import { narrowSelect, filterRows } from '../core/transform.js';
 import { Errors } from '../core/errors.js';
+import type { ApprovalToken } from '../core/approval.js';
+import type { Classification } from '../core/types.js';
+import type { Boundary, GuardQueryResult } from '../sdk/typescript/src/guard.js';
 
-/** Postgres adapter: schema-aware narrowing + result filtering + explain. */
-export interface PgOpts { allowed_fields: string[]; max_rows: number; tenant_field?: string; tenant_value?: string }
+/** Postgres adapter: schema-aware narrowing, result filtering, explain, and structural pg.Pool guard. */
+export interface PgOpts {
+  allowed_fields: string[];
+  allowed_filter_fields?: string[];
+  denied_fields?: string[];
+  allowed_tables?: string[];
+  max_rows: number;
+  tenant_field?: string;
+  tenant_value?: string;
+}
 
-/** Own sanity bounds — never trust caller-supplied adapter options blindly. */
+export interface SqlQueryable<TRow = Record<string, unknown>> {
+  query(text: string, values?: unknown[]): Promise<{ rows: TRow[]; rowCount?: number | null }>;
+}
+
+export interface PgGuardContext {
+  principal: string;
+  tenant?: string;
+  purpose?: string;
+  operation?: string;
+  resource?: string;
+  classification?: Classification;
+  destination?: string;
+  idempotency_key?: string;
+  approval_token?: ApprovalToken;
+}
+
+/** Own sanity bounds: never trust caller-supplied adapter options blindly. */
 export function validatePgOpts(opts: PgOpts): void {
   if (!Array.isArray(opts.allowed_fields) || opts.allowed_fields.length === 0) {
     throw Errors.policy('pg adapter requires a non-empty allowed_fields allowlist');
@@ -34,4 +61,54 @@ export function pgExplain(sql: string, opts: PgOpts): string {
     `removed_fields: ${r.removed_fields.join(',') || '(none)'}`,
     `proof: fields ⊆ allowed ∧ limit ≤ ${opts.max_rows} ∧ tenant predicate applied`,
   ].join('\n');
+}
+
+/**
+ * Wrap any node-postgres (`pg.Pool` / `pg.Client`) or compatible `SqlQueryable`
+ * so every `.query(sql, values)` call is AST-narrowed, tenant-scoped, row-filtered,
+ * and receipt-signed before returning rows.
+ */
+export function guardPgPool(
+  pool: SqlQueryable,
+  boundary: Boundary,
+  defaultContext: PgGuardContext,
+): {
+  query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    values?: unknown[],
+    overrideContext?: Partial<PgGuardContext>,
+  ): Promise<GuardQueryResult & { rows: TRow[]; rowCount: number }>;
+} {
+  return {
+    async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      values?: unknown[],
+      overrideContext?: Partial<PgGuardContext>,
+    ): Promise<GuardQueryResult & { rows: TRow[]; rowCount: number }> {
+      const ctx = { ...defaultContext, ...overrideContext };
+      const res = await boundary.guardQuery(
+        {
+          principal: ctx.principal,
+          tenant: ctx.tenant,
+          purpose: ctx.purpose,
+          operation: ctx.operation ?? 'db.query',
+          resource: ctx.resource ?? 'database',
+          sql,
+          classification: ctx.classification,
+          destination: ctx.destination,
+          idempotency_key: ctx.idempotency_key,
+          approval_token: ctx.approval_token,
+        },
+        async (effectiveSql) => {
+          const dbRes = await pool.query(effectiveSql, values);
+          return (dbRes.rows ?? []) as Record<string, unknown>[];
+        },
+      );
+      return {
+        ...res,
+        rows: res.rows as TRow[],
+        rowCount: res.rows.length,
+      };
+    },
+  };
 }

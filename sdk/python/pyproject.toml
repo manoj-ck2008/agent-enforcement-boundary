@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-enforcement-boundary"
+version = "1.0.0"
+description = "Zero-dependency Python SDK enforcing AI agent data-plane authorization, SQL AST narrowing, dot-path PII filtering, CIDR SSRF defense, and pre-execution idempotency."
+readme = "../../README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Manoj Chowdary Kari (AgreliusLabs)" }]
+keywords = ["ai-agents", "security", "guardrails", "sql-parser", "ssrf"]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=42.0"]
+
+[tool.setuptools.packages.find]
+include = ["boundary_sdk*"]

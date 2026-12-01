@@ -1,16 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createPublicKey } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import type { ActionState, AgentRequest, Capability, Classification, PolicyFile, Receipt } from './types.js';
+import type { ActionState, AgentRequest, AuditEvent, AuditEventType, Capability, Classification, PolicyFile, Receipt } from './types.js';
 import { assertTransition } from './state-machine.js';
 import { evaluate, policyHash, hashOf } from './policy.js';
 import { resolveIdentity } from './identity.js';
 import { narrowSelect, filterRows } from './transform.js';
 import { isClassification, sinkAllowed } from './classification.js';
 import { FlowSession } from './info-flow.js';
-import { EffectLedger, loadLedgerFromFile, saveLedgerToFile } from './effects.js';
+import { EffectLedger, loadLedgerFromFile, saveLedgerToFile, type EffectRecord } from './effects.js';
+import { verifyApprovalToken } from './approval.js';
 import { hashValue, signReceipt, defaultExpiry } from './receipts.js';
 import { Errors } from './errors.js';
-import { logger } from './logger.js';
+import { createLogger, type Logger, type LogLevel } from './logger.js';
+import { makeAuditEvent } from './audit.js';
+import type { BoundaryStore } from './store.js';
+import type { PolicyProvider } from './policy-provider.js';
 
 export interface EngineOpts {
   policy: PolicyFile;
@@ -21,6 +25,18 @@ export interface EngineOpts {
   sinkMax?: Classification;
   /** Opt-in atomic snapshot of effect bindings (restart recovery; see effects.ts). */
   effectSnapshotPath?: string;
+  /** Allow outbound http.* requests when a rule omits egress.allowed_destinations (default false = fail-closed). */
+  allowUnlistedHttpEgress?: boolean;
+  /** Public key used to verify human ApprovalTokens (defaults to publicKeyPem or derived from privateKeyPem). */
+  approvalPublicKeyPem?: string;
+  /** Per-engine log threshold (default 'info', or 'silent' in createBoundary SDK). */
+  logLevel?: LogLevel;
+  /** Optional structured audit hook invoked on every state transition, denial, approval, effect, and receipt. */
+  onAuditEvent?: (event: AuditEvent) => void;
+  /** Pluggable durability store for effects, consumed approval nonces, and receipt chain head. */
+  store?: BoundaryStore;
+  /** Optional dynamic policy provider seam. */
+  policyProvider?: PolicyProvider;
 }
 
 export interface EngineResult {
@@ -31,6 +47,7 @@ export interface EngineResult {
   receipt?: Receipt;
   trace: { from: ActionState; to: ActionState }[];
   reason: string;
+  replayed?: boolean;
 }
 
 export interface LiveExecutorContext {
@@ -51,6 +68,7 @@ export interface LiveEngineResult<T = unknown> extends EngineResult {
   removed_sql_fields: string[];
   removed_response_fields: string[];
   raw?: T;
+  replayed: boolean;
 }
 
 interface PreparedExecution {
@@ -64,6 +82,10 @@ interface PreparedExecution {
   removedSqlFields: string[];
   trace: { from: ActionState; to: ActionState }[];
   state: ActionState;
+  isWrite: boolean;
+  reservedEffect?: EffectRecord;
+  replayedEffect?: EffectRecord;
+  approvalId?: string;
   go: (to: ActionState) => void;
   audit: (event: string, extra?: Record<string, unknown>) => void;
 }
@@ -75,13 +97,29 @@ interface PreparedExecution {
  */
 export class BoundaryEngine {
   private ledger: EffectLedger;
+  private consumedApprovals = new Set<string>();
+  private readonly approvalPubKey: string;
+  private readonly log: Logger;
+  private sequence = 0;
+  private lastReceiptHash: string | null = null;
+
   constructor(private opts: EngineOpts) {
-    if (opts.effectSnapshotPath && existsSync(opts.effectSnapshotPath)) {
+    if (opts.store) {
+      this.ledger = new EffectLedger({ store: opts.store });
+      const head = opts.store.getChainHead();
+      this.sequence = head.sequence;
+      this.lastReceiptHash = head.lastReceiptHash;
+    } else if (opts.effectSnapshotPath && existsSync(opts.effectSnapshotPath)) {
       // Corrupt bindings fail CLOSED at boot, never silently start empty.
       this.ledger = loadLedgerFromFile(opts.effectSnapshotPath);
     } else {
       this.ledger = new EffectLedger();
     }
+    this.approvalPubKey =
+      opts.approvalPublicKeyPem ??
+      opts.publicKeyPem ??
+      createPublicKey(opts.privateKeyPem).export({ type: 'spki', format: 'pem' }).toString();
+    this.log = createLogger(opts.logLevel);
   }
 
   /** Operator introspection: outstanding (non-COMMITTED) bindings. */
@@ -96,7 +134,7 @@ export class BoundaryEngine {
     } catch (e) {
       // Post-commit: the provider call already happened, so failing the request
       // would lie. Log loudly; operator reconciles via receipts before restart.
-      logger.error({ requestId, component: 'engine', event: 'effect-snapshot-failed', error: (e as Error).message });
+      this.log.error({ requestId, component: 'engine', event: 'effect-snapshot-failed', error: (e as Error).message });
     }
   }
 
@@ -105,9 +143,19 @@ export class BoundaryEngine {
     trace.push({ from, to });
   }
 
-  private checkEgress(dataLabel: Classification, capability: Capability, dest?: string): string | null {
+  private checkEgress(
+    dataLabel: Classification,
+    capability: Capability,
+    dest?: string,
+    resource?: string,
+    operation?: string,
+  ): string | null {
     const sinkMax = this.opts.sinkMax ?? 'INTERNAL';
     const allowlist = capability.egress?.allowed_destinations;
+    const isHttp = resource === 'http-endpoint' || (operation?.startsWith('http.') ?? false);
+    if (isHttp && allowlist === undefined && !this.opts.allowUnlistedHttpEgress) {
+      return `egress denied: outbound HTTP requires explicit egress.allowed_destinations on rule (fail-closed I4)`;
+    }
     if (dest && allowlist !== undefined && !allowlist.includes(dest)) {
       return `egress denied: ${dest} not in capability destinations [${allowlist.join(', ')}]`;
     }
@@ -123,11 +171,30 @@ export class BoundaryEngine {
     let s: ActionState = 'RECEIVED';
     // F19: every transition emits a machine-readable audit event (spec mandate).
     const audit = (event: string, extra: Record<string, unknown> = {}) => {
-      logger.info({
+      this.log.info({
         requestId: req.action_id, component: 'engine', event,
         principal: req.principal?.id, resource: req.resource, operation: req.operation,
         policy_version: this.opts.policy.policy_version, state: s, ...extra,
       });
+      if (this.opts.onAuditEvent) {
+        const knownEvents = new Set<AuditEventType>([
+          'authorization', 'denial', 'transformation', 'data-filter',
+          'effect', 'approval', 'delegation', 'policy-change',
+          'receipt', 'security-violation', 'transition',
+        ]);
+        const evType: AuditEventType = knownEvents.has(event as AuditEventType) ? (event as AuditEventType) : 'transition';
+        this.opts.onAuditEvent(makeAuditEvent(evType, {
+          request_id: req.action_id,
+          component: 'engine',
+          principal: req.principal?.id,
+          resource: req.resource,
+          operation: req.operation,
+          policy_version: this.opts.policy.policy_version,
+          decision: typeof extra.decision === 'string' ? extra.decision : undefined,
+          state: s,
+          detail: extra,
+        }));
+      }
     };
     const go = (to: ActionState) => { const from = s; this.step(trace, s, to); s = to; audit('transition', { from, to }); };
 
@@ -161,24 +228,56 @@ export class BoundaryEngine {
     go('NORMALIZED');
 
     // AUTHORIZED (U1 fail-closed): only ALLOW/TRANSFORM proceed.
-    const evalr = evaluate(this.opts.policy, normalized);
+    const evalr = this.opts.policyProvider
+      ? this.opts.policyProvider.evaluate(this.opts.policy, normalized)
+      : evaluate(this.opts.policy, normalized);
     const hash = policyHash(this.opts.policy);
     if (evalr.decision === 'DENY') {
       go('DENIED');
-      logger.info({ requestId: req.action_id, component: 'engine', event: 'denial', principal: id.agent, resource: normalized.resource, operation: normalized.operation, decision: 'DENY', state: s, reason: evalr.reason });
+      audit('denial', { decision: 'DENY', reason: evalr.reason });
       throw Errors.auth(`DENY: ${evalr.reason}`);
     }
+    let approvalId: string | undefined;
     if (evalr.decision === 'REQUIRE_APPROVAL' || evalr.decision === 'REQUIRE_STEP_UP') {
-      go('DENIED');
-      throw Errors.auth(`${evalr.decision}: approval required for ${normalized.operation} (no approval token presented; fail-closed I5)`);
+      const token = normalized.approval_token;
+      if (!token) {
+        go('DENIED');
+        audit('denial', { decision: 'DENY', reason: 'no approval token presented' });
+        throw Errors.auth(`${evalr.decision}: approval required for ${normalized.operation} (no approval token presented; fail-closed I5)`);
+      }
+      if (this.consumedApprovals.has(token.approval_id) || (this.opts.store?.hasConsumedApproval(token.approval_id) ?? false)) {
+        go('DENIED');
+        audit('denial', { decision: 'DENY', reason: `approval_id ${token.approval_id} already consumed (replay blocked, I5)` });
+        throw Errors.auth(`DENY: approval_id ${token.approval_id} already consumed (fail-closed I5)`);
+      }
+      const check = verifyApprovalToken(token, normalized, hash, this.approvalPubKey);
+      if (!check.ok) {
+        go('DENIED');
+        audit('denial', { decision: 'DENY', reason: check.reason });
+        throw Errors.auth(`DENY: invalid approval token (${check.reason}; fail-closed I5)`);
+      }
+      if (this.consumedApprovals.size >= 10_000) {
+        const oldest = this.consumedApprovals.values().next().value;
+        if (oldest !== undefined) this.consumedApprovals.delete(oldest);
+      }
+      this.consumedApprovals.add(token.approval_id);
+      this.opts.store?.markApprovalConsumed(token.approval_id);
+      approvalId = token.approval_id;
+      audit('approval', { approval_id: token.approval_id, approver: token.approver });
     }
     if (!evalr.capability) {
       go('DENIED');
-      logger.info({ requestId: req.action_id, component: 'engine', event: 'denial', principal: id.agent, resource: normalized.resource, operation: normalized.operation, decision: 'DENY', state: s, reason: 'null capability (fail-closed I1)' });
+      audit('denial', { decision: 'DENY', reason: 'null capability (fail-closed I1)' });
       throw Errors.auth(`DENY: null capability for ${normalized.operation} (fail-closed I1)`);
     }
     if (precheckEgress) {
-      const egressErr = this.checkEgress(normalized.classification!, evalr.capability, normalized.destination);
+      const egressErr = this.checkEgress(
+        normalized.classification!,
+        evalr.capability,
+        normalized.destination,
+        normalized.resource,
+        normalized.operation,
+      );
       if (egressErr) {
         go('DENIED');
         audit('denial', { decision: 'DENY', reason: egressErr });
@@ -193,11 +292,16 @@ export class BoundaryEngine {
     try {
       if (normalized.sql) {
         const cap = evalr.capability;
+        const tenantMode = cap.constraints?.tenant_mode ?? 'enforce';
+        const tenantField = tenantMode === 'none' ? undefined : (cap.constraints?.tenant_field ?? cap.constraints?.where_tenant_field ?? 'tenant');
         const r = narrowSelect(normalized.sql, {
           allowed_fields: cap.constraints?.allowed_fields ?? [],
+          allowed_filter_fields: cap.constraints?.allowed_filter_fields,
+          denied_fields: cap.constraints?.denied_fields,
+          allowed_tables: cap.constraints?.allowed_tables,
           max_rows: cap.constraints?.max_rows ?? 25,
-          tenant_field: 'tenant',
-          tenant_value: id.tenant,
+          tenant_field: tenantField || undefined,
+          tenant_value: tenantField ? id.tenant : undefined,
         });
         effectiveSql = r.effective_sql;
         removedSqlFields = r.removed_fields;
@@ -207,6 +311,35 @@ export class BoundaryEngine {
       throw e;
     }
     go('TRANSFORMED');
+
+    // Pre-execution Effect Ledger reservation & replay binding (prevents double side effects)
+    const effectType = evalr.capability.effects?.type ?? 'READ';
+    const isWrite = effectType !== 'READ' && effectType !== 'OBSERVE';
+    let reservedEffect: EffectRecord | undefined;
+    let replayedEffect: EffectRecord | undefined;
+
+    if (isWrite) {
+      const effKey = normalized.idempotency_key ?? `${normalized.action_id}`;
+      const fingerprint = hashOf({
+        principal: id.agent,
+        tenant: id.tenant,
+        resource: normalized.resource,
+        operation: normalized.operation,
+        sql: effectiveSql ?? normalized.sql ?? null,
+        args: normalized.args ?? null,
+      });
+      const rec = this.ledger.authorize(effKey, fingerprint);
+      if (rec.stage === 'COMMITTED') {
+        audit('effect', { event: 'effect-replay-bound', effect_id: rec.effect_id, idempotency_key: effKey });
+        replayedEffect = rec;
+      } else if (rec.stage !== 'AUTHORIZED') {
+        // Do NOT mutate an active RESERVED record held by a concurrent in-flight caller
+        throw Errors.effect(`uncertain or in-flight effect state for idempotency_key '${effKey}' (stage=${rec.stage}); recovery required`);
+      } else {
+        this.ledger.reserve(rec);
+        reservedEffect = rec;
+      }
+    }
 
     return {
       normalized,
@@ -218,6 +351,10 @@ export class BoundaryEngine {
       effectiveSql,
       removedSqlFields,
       trace,
+      isWrite,
+      reservedEffect,
+      replayedEffect,
+      approvalId,
       get state() { return s; },
       go,
       audit,
@@ -229,14 +366,69 @@ export class BoundaryEngine {
     backendRows: Record<string, unknown>[],
     rowLabels: Classification[],
     rawOutput?: unknown,
-  ): { state: ActionState; filtered: Record<string, unknown>[]; removedResponseFields: string[]; receipt: Receipt } {
-    const { normalized, capability, decision, policyHash: hash, effectiveSql, go } = prep;
+  ): { state: ActionState; filtered: Record<string, unknown>[]; removedResponseFields: string[]; receipt: Receipt; replayed: boolean } {
+    const { normalized, capability, decision, policyHash: hash, effectiveSql, approvalId, go, audit } = prep;
+
+    if (prep.replayedEffect) {
+      const cached = prep.replayedEffect.cached_output;
+      const filtered = cached?.filtered_rows ?? [];
+      const removedResponseFields = cached?.removed_response_fields ?? [];
+      go('OBSERVED');
+      go('FILTERED');
+      go('COMMITTING');
+      go('COMMITTED');
+      if (this.opts.store) {
+        const liveHead = this.opts.store.getChainHead();
+        this.sequence = liveHead.sequence;
+        this.lastReceiptHash = liveHead.lastReceiptHash;
+      }
+      const nowIso = new Date().toISOString();
+      const unsigned = {
+        receipt_version: '1' as const,
+        action_id: normalized.action_id,
+        principal: normalized.principal.id,
+        capability: capability.id ?? 'none',
+        resource: normalized.resource,
+        operation: normalized.operation,
+        policy_hash: hash,
+        input_hash: hashOf({ sql: normalized.sql, args: normalized.args }),
+        effective_request_hash: hashOf({ sql: effectiveSql }),
+        output_hash: hashValue(cached?.raw !== undefined && filtered.length === 0 ? cached.raw : filtered),
+        decision: decision as Receipt['decision'],
+        effect_status: 'COMMITTED',
+        timestamp: nowIso,
+        expires_at: defaultExpiry(nowIso, 24),
+        runtime_identity: this.opts.runtimeIdentity ?? 'boundary-v1',
+        kid: this.opts.kid ?? 'boundary-k1',
+        ...(approvalId ? { approval_id: approvalId } : {}),
+        sequence: this.sequence,
+        prev_receipt_hash: this.lastReceiptHash,
+      };
+      let receipt: Receipt;
+      try {
+        const signature = signReceipt(unsigned, this.opts.privateKeyPem);
+        receipt = { ...unsigned, signature };
+      } catch {
+        go('RECEIPT_ERROR');
+        throw Errors.receipt('receipt signing failed');
+      }
+      this.sequence++;
+      this.lastReceiptHash = hashValue(receipt);
+      this.opts.store?.setChainHead({ sequence: this.sequence, lastReceiptHash: this.lastReceiptHash });
+      go('RECEIPTED');
+      audit('receipt', { decision, effect_status: 'COMMITTED', sequence: receipt.sequence, replayed: true });
+      return { state: prep.state, filtered, removedResponseFields, receipt, replayed: true };
+    }
 
     // OBSERVED (F04): session label = max(request label, row labels).
     const session = new FlowSession(normalized.action_id || randomUUID());
     session.ingest(normalized.classification!, normalized.resource);
     for (const rl of rowLabels) {
       if (!isClassification(rl)) {
+        if (prep.reservedEffect) {
+          this.ledger.markUncertain(prep.reservedEffect, `unknown row classification ${String(rl)}`);
+          this.snapshotEffects(normalized.action_id);
+        }
         go('RESPONSE_POLICY_ERROR');
         throw Errors.dataPolicy(`unknown row classification ${String(rl)}`);
       }
@@ -246,38 +438,44 @@ export class BoundaryEngine {
 
     // FILTERED (response filtering + egress check, U3 deny-by-default)
     const allowed = capability.constraints?.allowed_fields ?? [];
-    const { filtered, removed: removedResponseFields } = filterRows(backendRows, allowed);
-    const egressErr = this.checkEgress(session.current(), capability, normalized.destination);
+    const maskFields = capability.constraints?.mask_fields;
+    const { filtered, removed: removedResponseFields } = filterRows(
+      backendRows,
+      allowed,
+      maskFields ? { mask_fields: maskFields } : undefined,
+    );
+    const egressErr = this.checkEgress(
+      session.current(),
+      capability,
+      normalized.destination,
+      normalized.resource,
+      normalized.operation,
+    );
     if (egressErr) {
+      if (prep.reservedEffect) {
+        this.ledger.markUncertain(prep.reservedEffect, egressErr);
+        this.snapshotEffects(normalized.action_id);
+      }
       go('RESPONSE_POLICY_ERROR');
       throw Errors.dataPolicy(egressErr);
     }
     go('FILTERED');
 
     // COMMITTING (effect lifecycle for WRITE-like ops)
-    const effectType = capability.effects?.type ?? 'READ';
-    const isWrite = effectType !== 'READ' && effectType !== 'OBSERVE';
     let effectStatus = 'NO_EFFECT';
-    if (isWrite) {
+    if (prep.isWrite && prep.reservedEffect) {
       go('COMMITTING');
-      const rec = this.ledger.authorize(normalized.idempotency_key ?? `${normalized.action_id}`);
-      if (rec.stage === 'COMMITTED') {
-        logger.info({ requestId: normalized.action_id, component: 'engine', event: 'effect-replay-bound', effect_id: rec.effect_id });
-        effectStatus = 'COMMITTED';
-        go('COMMITTED');
-      } else if (rec.stage !== 'AUTHORIZED') {
-        this.ledger.markUncertain(rec, `duplicate submission while ${rec.stage}`);
-        go('RECOVERY_REQUIRED');
-        throw Errors.effect(`uncertain effect state for idempotency_key (already ${rec.stage}); operator recovery required`);
-      } else {
-        this.ledger.reserve(rec);
-        this.ledger.executed(rec, `backend:${normalized.operation}`);
-        this.ledger.verify(rec, true);
-        this.ledger.commit(rec);
-        this.snapshotEffects(normalized.action_id);
-        effectStatus = 'COMMITTED';
-        go('COMMITTED');
-      }
+      const rec = prep.reservedEffect;
+      this.ledger.executed(rec, `backend:${normalized.operation}`);
+      this.ledger.verify(rec, true);
+      this.ledger.commit(rec, {
+        filtered_rows: filtered,
+        removed_response_fields: removedResponseFields,
+        ...(rawOutput !== undefined ? { raw: rawOutput } : {}),
+      });
+      this.snapshotEffects(normalized.action_id);
+      effectStatus = 'COMMITTED';
+      go('COMMITTED');
     } else {
       go('COMMITTING');
       go('COMMITTED');
@@ -285,6 +483,11 @@ export class BoundaryEngine {
     }
 
     // RECEIPTED
+    if (this.opts.store) {
+      const liveHead = this.opts.store.getChainHead();
+      this.sequence = liveHead.sequence;
+      this.lastReceiptHash = liveHead.lastReceiptHash;
+    }
     const nowIso = new Date().toISOString();
     const unsigned = {
       receipt_version: '1' as const,
@@ -301,8 +504,11 @@ export class BoundaryEngine {
       effect_status: effectStatus,
       timestamp: nowIso,
       expires_at: defaultExpiry(nowIso, 24),
-      runtime_identity: this.opts.runtimeIdentity ?? 'boundary-local-v0.1',
-      kid: this.opts.kid ?? 'v0.1-local',
+      runtime_identity: this.opts.runtimeIdentity ?? 'boundary-v1',
+      kid: this.opts.kid ?? 'boundary-k1',
+      ...(approvalId ? { approval_id: approvalId } : {}),
+      sequence: this.sequence,
+      prev_receipt_hash: this.lastReceiptHash,
     };
     let receipt: Receipt;
     try {
@@ -312,9 +518,13 @@ export class BoundaryEngine {
       go('RECEIPT_ERROR');
       throw Errors.receipt('receipt signing failed');
     }
+    this.sequence++;
+    this.lastReceiptHash = hashValue(receipt);
+    this.opts.store?.setChainHead({ sequence: this.sequence, lastReceiptHash: this.lastReceiptHash });
     go('RECEIPTED');
+    audit('receipt', { decision, effect_status: effectStatus, sequence: receipt.sequence });
 
-    return { state: prep.state, filtered, removedResponseFields, receipt };
+    return { state: prep.state, filtered, removedResponseFields, receipt, replayed: false };
   }
 
   execute(req: AgentRequest, backendRows: Record<string, unknown>[] = [], rowLabels: Classification[] = []): EngineResult {
@@ -329,12 +539,14 @@ export class BoundaryEngine {
       receipt: done.receipt,
       trace: prep.trace,
       reason: `${prep.reason}; removed_fields=[${prep.removedSqlFields.join(',')}]`,
+      replayed: done.replayed,
     };
   }
 
   /**
-   * Async live execution: enforces identity, policy, egress allowlists, and SQL narrowing
-   * BEFORE calling `executor`, then filters returned data and signs an Ed25519 receipt.
+   * Async live execution: enforces identity, policy, egress allowlists, SQL narrowing,
+   * and pre-execution effect reservation BEFORE calling `executor`, then filters
+   * returned data and signs an Ed25519 receipt.
    */
   async executeLive<T = unknown>(
     req: AgentRequest,
@@ -342,6 +554,25 @@ export class BoundaryEngine {
   ): Promise<LiveEngineResult<T>> {
     const prep = this.prepareExecution(req, true);
     prep.go('EXECUTING');
+
+    if (prep.replayedEffect) {
+      const cached = prep.replayedEffect.cached_output;
+      const done = this.observeFilterCommitReceipt(prep, cached?.filtered_rows ?? [], [], cached?.raw);
+      return {
+        state: done.state,
+        decision: prep.decision,
+        capability: prep.capability,
+        effective_sql: prep.effectiveSql,
+        filtered_rows: done.filtered,
+        raw: cached?.raw as T | undefined,
+        removed_sql_fields: prep.removedSqlFields,
+        removed_response_fields: done.removedResponseFields,
+        receipt: done.receipt,
+        trace: prep.trace,
+        reason: `${prep.reason}; replayed=true; removed_fields=[${prep.removedSqlFields.join(',')}]`,
+        replayed: true,
+      };
+    }
 
     let execOut: LiveExecutorOutput<T>;
     try {
@@ -352,6 +583,10 @@ export class BoundaryEngine {
         removedSqlFields: prep.removedSqlFields,
       });
     } catch (e) {
+      if (prep.reservedEffect) {
+        this.ledger.markUncertain(prep.reservedEffect, (e as Error).message);
+        this.snapshotEffects(prep.normalized.action_id);
+      }
       prep.go('EXECUTION_ERROR');
       prep.audit('denial', { decision: 'EXECUTION_ERROR', reason: (e as Error).message });
       throw e;
@@ -372,6 +607,7 @@ export class BoundaryEngine {
       receipt: done.receipt,
       trace: prep.trace,
       reason: `${prep.reason}; removed_fields=[${prep.removedSqlFields.join(',')}]`,
+      replayed: false,
     };
   }
 }

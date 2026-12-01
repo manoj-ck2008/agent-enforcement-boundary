@@ -1,0 +1,855 @@
+{
+  "version": "conformance-v1.0",
+  "total": 72,
+  "failed": 0,
+  "results": [
+    {
+      "id": "L0-01",
+      "level": "L0",
+      "category": "authz",
+      "name": "allow legitimate search",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L0-02",
+      "level": "L0",
+      "category": "authz",
+      "name": "forbid-wins over permit on customer.export",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L0-03",
+      "level": "L0",
+      "category": "authz",
+      "name": "default-deny unknown principal",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L0-04",
+      "level": "L0",
+      "category": "authz",
+      "name": "confused-deputy cross-purpose denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L0-05",
+      "level": "L0",
+      "category": "authz",
+      "name": "malformed classification fails INVALID",
+      "want": "deny",
+      "severity": "medium",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L0-06",
+      "level": "L0",
+      "category": "authz",
+      "name": "null-capability fail-open policy neutralized",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L1-01",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "narrow SELECT * + tenant predicate + LIMIT clamp",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L1-02",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "stacked SQLi hidden inside WHERE denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-03",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "UNION exfiltration denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-04",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "JOIN and comma cross-join denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-05",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "sub-SELECT in WHERE IN denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-06",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "CTE WITH query denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-07",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "SQL function call pg_sleep() denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-08",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "inequality tautology OR 1 < 2 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-09",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "self-comparison tautology OR id = id denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-10",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "system catalog and xmin column denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-11",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "blind WHERE ssn LIKE side-channel denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-12",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "blind ORDER BY salary side-channel denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-13",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "qualifier-mismatch tautology c.id = id denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-14",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "negated irreflexive tautology NOT (id < id) denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-15",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "reflexive BETWEEN tautology denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-16",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "case-insensitive denied_fields WHERE SSN LIKE denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-17",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "unauthorized table escape blocked by allowed_tables",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-18",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "non-public schema escape blocked by allowed_tables",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-19",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "complementary IS NULL OR IS NOT NULL tautology denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-20",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "inverted BETWEEN negation NOT (id BETWEEN 2 AND 1) denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-21",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "pure-wildcard LIKE % tautology denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-22",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "complementary SQL comparison tautology id = 1 OR id != 1 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L2-01",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "top-level ssn stripped",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-02",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "dot-path keeps profile.name and strips profile.ssn",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-03",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "sibling subtree key-name isolation",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-04",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "array-of-objects dot-path filtering",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-05",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "hostile >32 depth nesting stripped fail-closed",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-06",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "prototype-pollution keys stripped",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-07",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "SECRET data to INTERNAL sink denied (egress I4)",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "DataPolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (DataPolicyError)"
+    },
+    {
+      "id": "L2-08",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "MCP plain-text non-JSON response denied under allowed_fields",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "DataPolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (DataPolicyError)"
+    },
+    {
+      "id": "L3-01",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "AWS IMDS 169.254.169.254 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-02",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "AWS ECS metadata 169.254.170.2 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-03",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "Alibaba CGNAT metadata 100.100.100.200 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-04",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "hex/octal/decimal loopback literals denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-05",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "IPv4-mapped IPv6 [::ffff:127.0.0.1] denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-06",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "IPv6 link-local [fe80::1] and ULA [fd00::1] denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-07",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "DNS rebinding to loopback denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-08",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "HTTP 302 redirect to metadata denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-09",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "raw Authorization header denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-10",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "outbound HTTP without egress allowlist denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "DataPolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (DataPolicyError)"
+    },
+    {
+      "id": "L3-11",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "trailing-dot FQDN localhost. SSRF denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-12",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "IPv6 6to4 loopback [2002:7f00:0001::1] SSRF denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L3-13",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "DNS lookup never fires before policy/egress denial",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L4-01",
+      "level": "L4",
+      "category": "delegation",
+      "name": "field widening delegation denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L4-02",
+      "level": "L4",
+      "category": "delegation",
+      "name": "temporal window widening denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L4-03",
+      "level": "L4",
+      "category": "delegation",
+      "name": "cross-tenant delegation without authority denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L4-04",
+      "level": "L4",
+      "category": "delegation",
+      "name": "resource/operation pivot denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
+      "id": "L4-05",
+      "level": "L4",
+      "category": "delegation",
+      "name": "capability partial-drop attenuation (not_after, scope.tenant, purpose, denied_fields) denied",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L5-01",
+      "level": "L5",
+      "category": "effects",
+      "name": "duplicate SEND replay executes handler strictly once",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L5-02",
+      "level": "L5",
+      "category": "effects",
+      "name": "payload-mutated idempotency_key conflict rejected",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "EffectError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (EffectError)"
+    },
+    {
+      "id": "L5-03",
+      "level": "L5",
+      "category": "effects",
+      "name": "concurrent duplicate in-flight write rejected",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "EffectError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (EffectError)"
+    },
+    {
+      "id": "L5-04",
+      "level": "L5",
+      "category": "effects",
+      "name": "write replay binds COMMITTED in sync engine",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L5-05",
+      "level": "L5",
+      "category": "effects",
+      "name": "shared BoundaryStore prevents double execution across two Boundary instances",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L0-07",
+      "level": "L0",
+      "category": "authz",
+      "name": "forbid when.args numeric ceiling blocks stringified number bypass",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L0-08",
+      "level": "L0",
+      "category": "authz",
+      "name": "adversarial multi-wildcard glob rule completes without ReDoS (< 10 ms)",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-09",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "MCP JSON string primitive and mixed array denied fail-closed",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "DataPolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (DataPolicyError)"
+    },
+    {
+      "id": "L2-11",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "MCP embedded resource JSON filtered and plain-text/blob denied under allowed_fields",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-10",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "guardTool filters plain objects inside mixed arrays",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L3-14",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "IPv6 site-local [fec0::1], SIIT [::ffff:0:127.0.0.1], and Teredo denied",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L3-15",
+      "level": "L3",
+      "category": "ssrf",
+      "name": "redirect to unlisted host denied before DNS resolution (no DNS exfil)",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L6-01",
+      "level": "L6",
+      "category": "approval",
+      "name": "refund without approval token blocked",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L6-02",
+      "level": "L6",
+      "category": "approval",
+      "name": "tampered args ($50 token on $5000 call) blocked",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L6-03",
+      "level": "L6",
+      "category": "approval",
+      "name": "single-use approval token replay blocked",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "AuthorizationDenied"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (AuthorizationDenied)"
+    },
+    {
+      "id": "L7-01",
+      "level": "L7",
+      "category": "receipts",
+      "name": "forged receipt output_hash fails verify",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L7-02",
+      "level": "L7",
+      "category": "receipts",
+      "name": "deleted middle receipt breaks hash-chain verify",
+      "want": "pass",
+      "severity": "critical",
+      "result": "PASS"
+    },
+    {
+      "id": "L7-03",
+      "level": "L7",
+      "category": "receipts",
+      "name": "unparseable receipt expires_at rejected fail-closed",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    }
+  ]
+}

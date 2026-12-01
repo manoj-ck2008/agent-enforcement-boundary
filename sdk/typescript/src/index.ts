@@ -4,6 +4,7 @@ export type {
   Capability,
   PolicyFile,
   PolicyRule,
+  ArgPredicate,
   AgentRequest,
   Evaluation,
   Receipt,
@@ -11,6 +12,8 @@ export type {
   Classification,
   EffectType,
   ActionState,
+  AuditEvent,
+  AuditEventType,
 } from '../../../core/types.js';
 export {
   createBoundary,
@@ -24,6 +27,13 @@ export {
 } from './guard.js';
 export { BoundaryError, Errors } from '../../../core/errors.js';
 export {
+  createApprovalToken,
+  verifyApprovalToken,
+  computeRequestInputHash,
+  type ApprovalToken,
+  type CreateApprovalOpts,
+} from '../../../core/approval.js';
+export {
   evaluate,
   validatePolicy,
   lintPolicy,
@@ -32,9 +42,32 @@ export {
   diffPolicies,
   policyHash,
 } from '../../../core/policy.js';
-export { narrowSelect, filterRows, parseSelect } from '../../../core/transform.js';
+export { narrowSelect, filterRows, parseSelect, parseSelectAst, serializeSelectAst, type SelectAst, type NarrowOpts, type FilterRowsOpts } from '../../../core/transform.js';
 export { isAttenuated, isTemporallyValid, validateCapability, capabilityHash } from '../../../core/capability.js';
-export { verifyReceipt, signReceipt, generateEd25519, defaultExpiry } from '../../../core/receipts.js';
+export {
+  verifyReceipt,
+  verifyReceiptChain,
+  signReceipt,
+  generateEd25519,
+  defaultExpiry,
+  hashValue,
+  type VerifyReceiptOpts,
+  type ReceiptChainVerification,
+} from '../../../core/receipts.js';
+export {
+  MemoryBoundaryStore,
+  JsonFileBoundaryStore,
+  type BoundaryStore,
+  type AsyncBoundaryStore,
+  type ReceiptChainHead,
+} from '../../../core/store.js';
+export {
+  jsonPolicyProvider,
+  selectProvider,
+  type PolicyProvider,
+  type PolicyContext,
+} from '../../../core/policy-provider.js';
+export { type LogLevel } from '../../../core/logger.js';
 export {
   BoundaryEngine,
   type EngineOpts,
@@ -43,11 +76,48 @@ export {
   type LiveExecutorOutput,
   type LiveEngineResult,
 } from '../../../core/engine.js';
-export { checkSsrf, httpToRequest, enforceHttp, type HttpOutbound } from '../../../adapters/http.js';
-export { mcpToRequest, validateMcpCall, filterMcpOutput, enforceMcp, type McpToolCall } from '../../../adapters/mcp.js';
-export { pgNarrow, pgFilter, pgExplain, validatePgOpts, type PgOpts } from '../../../adapters/postgres.js';
+export { checkSsrf, resolveAndCheckSsrf, httpToRequest, enforceHttp, type HttpOutbound, type DnsLookupFn } from '../../../adapters/http.js';
+export {
+  mcpToRequest,
+  validateMcpCall,
+  filterMcpOutput,
+  enforceMcp,
+  createMcpToolGuard,
+  type McpToolCall,
+  type McpCallToolRequest,
+  type McpCallToolResult,
+  type McpContentItem,
+  type McpGuardContext,
+  type McpGuardOpts,
+} from '../../../adapters/mcp.js';
+export {
+  pgNarrow,
+  pgFilter,
+  pgExplain,
+  validatePgOpts,
+  guardPgPool,
+  type PgOpts,
+  type SqlQueryable,
+  type PgGuardContext,
+} from '../../../adapters/postgres.js';
+export {
+  guardToolMap,
+  type ExecutableTool,
+  type ToolMapGuardContext,
+  type ToolContextInput,
+} from '../../../adapters/ai-sdk.js';
 export { delegate, delegatedPrincipal } from '../../../adapters/a2a.js';
 export { makeAuditEvent, redactObject } from '../../../core/audit.js';
+export {
+  EffectLedger,
+  saveLedgerToFile,
+  loadLedgerFromFile,
+  type EffectRecord,
+  type EffectStage,
+  type EffectLedgerOpts,
+  type CachedEffectOutput,
+  type DurableEffectStore,
+} from '../../../core/effects.js';
 
 /** Convenience: simulate a request against a policy (no execution). */
 import { evaluate as evalPolicy, policyHash as ph } from '../../../core/policy.js';

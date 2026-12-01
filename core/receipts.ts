@@ -10,7 +10,23 @@ export function hashValue(v: unknown): string {
   return sha256Hex(canonicalize(v));
 }
 
-export interface Keypair { publicKey: string; privateKey: string; kid: string }
+export interface Keypair {
+  publicKey: string;
+  privateKey: string;
+  kid: string;
+}
+
+export interface VerifyReceiptOpts {
+  now?: number;
+  enforceExpiry?: boolean;
+  allowMissingExpiry?: boolean;
+}
+
+export interface ReceiptChainVerification {
+  valid: boolean;
+  brokenAtIndex?: number;
+  reason?: string;
+}
 
 export function generateEd25519(kid = 'v0.1-local'): Keypair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -33,7 +49,7 @@ export function defaultExpiry(fromIso?: string, hours = 24): string {
   return new Date((Number.isNaN(base) ? Date.now() : base) + hours * 3600_000).toISOString();
 }
 
-export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: number; enforceExpiry?: boolean; allowMissingExpiry?: boolean }): boolean {
+export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: VerifyReceiptOpts): boolean {
   const { signature, ...unsigned } = r;
   const payload = Buffer.from(canonicalize(unsigned), 'utf8');
   try {
@@ -47,6 +63,39 @@ export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: { now?: n
   if (!r.expires_at) return opts?.allowMissingExpiry === true;
   const now = opts?.now ?? Date.now();
   const exp = Date.parse(r.expires_at);
-  if (!Number.isNaN(exp) && now > exp) return false;
+  if (Number.isNaN(exp) || now > exp) return false;
   return true;
+}
+
+/** Verify cryptographic integrity and continuity of an ordered receipt hash-chain. */
+export function verifyReceiptChain(
+  receipts: Receipt[],
+  publicKeyPem: string,
+  opts?: VerifyReceiptOpts,
+): ReceiptChainVerification {
+  if (!Array.isArray(receipts)) {
+    return { valid: false, brokenAtIndex: 0, reason: 'receipts must be an array' };
+  }
+  for (let i = 0; i < receipts.length; i++) {
+    const r = receipts[i];
+    if (!verifyReceipt(r, publicKeyPem, opts)) {
+      return { valid: false, brokenAtIndex: i, reason: `receipt signature or expiry invalid at index ${i}` };
+    }
+    if (r.sequence !== i) {
+      return {
+        valid: false,
+        brokenAtIndex: i,
+        reason: `sequence mismatch at index ${i}: expected ${i}, got ${String(r.sequence)}`,
+      };
+    }
+    const expectedPrev = i === 0 ? null : hashValue(receipts[i - 1]);
+    if (r.prev_receipt_hash !== expectedPrev) {
+      return {
+        valid: false,
+        brokenAtIndex: i,
+        reason: `prev_receipt_hash mismatch at index ${i}`,
+      };
+    }
+  }
+  return { valid: true };
 }

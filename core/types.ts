@@ -24,7 +24,17 @@ export interface Capability {
   purpose?: { id: string };
   resource: { type: string; scope?: Record<string, string> };
   operation: { type: string };
-  constraints?: { max_rows?: number; allowed_fields?: string[]; where_tenant_field?: string };
+  constraints?: {
+    max_rows?: number;
+    allowed_fields?: string[];
+    allowed_filter_fields?: string[];
+    denied_fields?: string[];
+    allowed_tables?: string[];
+    tenant_field?: string;
+    tenant_mode?: 'enforce' | 'none';
+    mask_fields?: string[];
+    where_tenant_field?: string;
+  };
   data_policy?: { maximum_classification: Classification };
   egress?: { allowed_destinations?: string[] };
   effects?: { type: EffectType };
@@ -35,13 +45,43 @@ export interface Capability {
   evidence?: { receipt?: 'required' | 'optional' };
 }
 
+export type ArgPredicate =
+  | string
+  | number
+  | boolean
+  | {
+      eq?: unknown;
+      ne?: unknown;
+      gt?: number;
+      gte?: number;
+      lt?: number;
+      lte?: number;
+      in?: unknown[];
+    };
+
 export interface PolicyRule {
   id: string;
   permit: boolean; // true=permit, false=forbid
-  principal?: string; // agent id or '*'
-  operation?: string; // e.g. customer.search or '*'
-  when?: { purpose?: string; classification_lte?: Classification };
-  transform?: { max_rows?: number; allowed_fields?: string[]; tenant_scope?: string };
+  principal?: string; // agent id, glob, or '*'
+  resource?: string; // resource id, glob, or '*'
+  operation?: string; // e.g. customer.search, billing.*, or '*'
+  when?: {
+    purpose?: string;
+    tenant?: string;
+    classification_lte?: Classification;
+    args?: Record<string, ArgPredicate>;
+  };
+  transform?: {
+    max_rows?: number;
+    allowed_fields?: string[];
+    allowed_filter_fields?: string[];
+    denied_fields?: string[];
+    allowed_tables?: string[];
+    tenant_field?: string;
+    tenant_mode?: 'enforce' | 'none';
+    mask_fields?: string[];
+    tenant_scope?: string;
+  };
   egress?: { allowed_destinations?: string[] };
   effects?: EffectType; // explicit; omitted => heuristic fallback (linted)
   require_approval?: boolean;
@@ -66,6 +106,7 @@ export interface AgentRequest {
   destination?: string;
   classification?: Classification;
   idempotency_key?: string;
+  approval_token?: import('./approval.js').ApprovalToken;
 }
 
 export interface Evaluation {
@@ -96,6 +137,9 @@ export interface Receipt {
   expires_at?: string;
   runtime_identity: string;
   kid?: string;
+  approval_id?: string;
+  sequence?: number;
+  prev_receipt_hash?: string | null;
   signature: string;
 }
 

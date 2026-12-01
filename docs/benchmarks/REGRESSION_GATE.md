@@ -1,8 +1,8 @@
 # REGRESSION GATE (binding)
 
-Gated dims (reference runner ubuntu-latest, Node 24): policy p99 < 1ms · transform p99 < 1ms · filter p99 < 1ms · full-request p99 < 5ms · receipt p99 < 1ms.
+Gated dimensions (CI enforced): `policy_evaluation_ms.p99 < 0.25 ms`, `query_transform_ms.p99 < 0.50 ms`, and `full_request_ms.p99 < 3.00 ms`.
 
-- CI enforces the gate (`.github/workflows/ci.yml`): any gated dim regressing beyond its threshold fails the build.
-- Informational dims (large-policy, large-response, concurrency, memory) are recorded, not gated — a >20% regression vs `docs/benchmarks/baseline.json` requires a justification comment in the PR, not a failure.
-- Baselines update ONLY with explicit justification in the PR (new hardware, intentional cost with security rationale). Raw JSON artifacts live in `docs/benchmarks/` (`baseline.json`, `conformance-vX.json`).
-- win32 numbers in reports are development signals; the gate binds on the reference runner.
+- CI (`.github/workflows/ci.yml`) asserts `b.gates.policy_p99_lt_0_25ms && b.gates.transform_p99_lt_0_50ms && b.gates.full_p99_lt_3_00ms` and fails the build if any gate turns `false`.
+- Informational dimensions (large policy, large response, concurrency, memory) are recorded without blocking CI; a >20% regression against `docs/benchmarks/baseline.json` requires justification in the PR.
+- Raw JSON baseline and conformance artifacts live in `docs/benchmarks/` (`baseline.json`, `conformance-v1.0.json`).
+- Windows (`win32`) local numbers are development signals; CI (`ubuntu-latest`) is the binding gate.

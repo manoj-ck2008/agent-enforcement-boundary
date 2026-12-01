@@ -1,1 +1,0 @@
-# Roadmap — v0.1 (this): MCP/HTTP/PG, narrowing, receipts, CLI, bench, conformance. v0.5: A2A delegation hardening, TS SDK, lint+, more backends. v1.0: stable specs, prod adapters, perf baseline, upgrade path.
