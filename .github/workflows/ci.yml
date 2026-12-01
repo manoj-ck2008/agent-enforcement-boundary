@@ -1,19 +1,31 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 24 }
+        with:
+          node-version: ${{ matrix.node-version }}
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - run: npm run demo
       - run: node ./dist/cli/cli.js policy test examples/demo/policy.json examples/demo/policy-tests.json
-      - run: node ./dist/conformance/run.js
+      - run: npm run conformance
       - run: node ./dist/cli/cli.js policy lint examples/demo/policy.json
       - run: node ./dist/benchmark/run.js > /tmp/bench.json && node -e "const b=require('/tmp/bench.json');const g=(x,l)=>{if(x.p99>l){console.error('perf gate failed',x);process.exit(1)}};g(b.policy_evaluation_ms,1);g(b.query_transform_ms,1);g(b.full_request_ms,5)"
       - run: python3 sdk/python/boundary_sdk/__init__.py
+      - run: npm pack --dry-run
       - run: git diff --check
-      - run: node -e "const fs=require('fs');for(const f of ['docs/audits/POST_V0_1_AUDIT.md','docs/audits/COMPLETION_MATRIX.md','docs/security/LIMITATIONS.md','docs/security/DEPLOYMENT_ASSURANCE.md']){if(!fs.existsSync(f)){console.error('missing '+f);process.exit(1)}}"
+      - run: node -e "const fs=require('fs');for(const f of ['THREAT_MODEL.md','docs/security/LIMITATIONS.md','docs/security/DEPLOYMENT_ASSURANCE.md']){if(!fs.existsSync(f)){console.error('missing '+f);process.exit(1)}}"

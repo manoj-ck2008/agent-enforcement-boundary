@@ -12,6 +12,16 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["core/**/*.ts", "adapters/**/*.ts", "cli/**/*.ts", "sdk/typescript/**/*.ts", "benchmark/**/*.ts", "conformance/**/*.ts", "tests/**/*.ts"],
+  "include": [
+    "index.ts",
+    "core/**/*.ts",
+    "adapters/**/*.ts",
+    "cli/**/*.ts",
+    "sdk/typescript/**/*.ts",
+    "benchmark/**/*.ts",
+    "conformance/**/*.ts",
+    "examples/**/*.ts",
+    "tests/**/*.ts"
+  ],
   "exclude": ["node_modules", "dist", "console"]
 }
