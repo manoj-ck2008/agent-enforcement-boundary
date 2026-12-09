@@ -26,7 +26,14 @@ jobs:
       - run: node ./dist/cli/cli.js policy test examples/demo/policy.json examples/demo/policy-tests.json
       - run: node ./dist/cli/cli.js policy lint examples/demo/policy.json
       - run: node ./dist/cli/cli.js doctor
-      - run: npm pack --dry-run
+      - name: Test packaged CLI runners
+        run: |
+          consumer=$(mktemp -d)
+          archive=$(npm pack --silent --pack-destination "$consumer")
+          cd "$consumer"
+          npm install --no-audit --no-fund "./$archive"
+          ./node_modules/.bin/boundary conformance
+          ./node_modules/.bin/boundary benchmark
       - run: git diff --check
 
   verify-python:

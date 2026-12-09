@@ -64,6 +64,8 @@
     "dist/adapters/**/*.d.ts",
     "dist/sdk/typescript/**/*.js",
     "dist/sdk/typescript/**/*.d.ts",
+    "dist/benchmark/run.js",
+    "dist/conformance/run.js",
     "dist/cli/**/*.js",
     "dist/cli/**/*.d.ts",
     "dist/examples/**/*.js",
