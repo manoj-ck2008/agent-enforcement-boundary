@@ -141,8 +141,9 @@ def _compile_allowlist(allowed_fields: list[str], mask_fields: list[str] | None,
             bare_set.add(clean)
 
     mask_exact = {m.replace("[]", "") for m in (mask_fields or []) if "." in m}
-    mask_bare = {m for m in (mask_fields or []) if "." not in m}
+    mask_bare = {m.replace("[]", "") for m in (mask_fields or []) if "." not in m}
     return {
+        "mask_only": False,
         "has_dot": has_dot,
         "bare": bare_set,
         "exact": exact_paths,
@@ -190,14 +191,15 @@ def _filter_value(v: Any, cfg: dict, depth: int, path: str) -> Any:
         if k in FORBIDDEN_PROTO_KEYS:
             continue
         p = f"{path}.{k}" if path else k
-        is_container = isinstance(val, dict) or (isinstance(val, list) and _contains_dicts_deep(val))
-        if not _is_path_allowed(p, k, depth, is_container, cfg):
-            continue
+        if not cfg["mask_only"]:
+            is_container = isinstance(val, dict) or (isinstance(val, list) and _contains_dicts_deep(val))
+            if not _is_path_allowed(p, k, depth, is_container, cfg):
+                continue
         if p in cfg["mask_exact"] or k in cfg["mask_bare"]:
             out[k] = cfg["mask_value"]
             continue
         fv = _filter_value(val, cfg, depth + 1, p)
-        if fv is not None:
+        if fv is not None or (cfg["mask_only"] and val is None):
             out[k] = fv
     return out
 
@@ -513,7 +515,11 @@ class Boundary:
             tf = rule.get("transform") or {}
             allowed = tf.get("allowed_fields")
             mask = tf.get("mask_fields")
-            if allowed is not None and isinstance(raw, dict):
+            if allowed is None and mask:
+                cfg = _compile_allowlist([], mask, "[REDACTED]")
+                cfg["mask_only"] = True
+                data = _filter_value(raw, cfg, 0, "")
+            elif allowed is not None and isinstance(raw, dict):
                 data = filter_rows([raw], allowed, mask_fields=mask)[0]
             elif allowed is not None and isinstance(raw, list) and all(isinstance(x, dict) for x in raw):
                 data = filter_rows(raw, allowed, mask_fields=mask)

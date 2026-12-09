@@ -3,7 +3,7 @@ import { BoundaryEngine } from '../core/engine.js';
 import type { AgentRequest, Receipt } from '../core/types.js';
 import type { ApprovalToken } from '../core/approval.js';
 import { BoundaryError, Errors } from '../core/errors.js';
-import { filterRows } from '../core/transform.js';
+import { filterRows, maskJsonFields } from '../core/transform.js';
 import { sha256Hex, canonicalize } from '../core/capability.js';
 import { validateTenant } from '../core/identity.js';
 import type { Boundary } from '../sdk/typescript/src/guard.js';
@@ -98,51 +98,10 @@ export function enforceMcp(engine: BoundaryEngine, call: McpToolCall) {
   return engine.execute(mcpToRequest(call), []);
 }
 
-const MAX_MASK_DEPTH = 32;
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
-}
-
-function compileMaskRules(maskFields: string[]): { maskExact: Set<string>; maskBare: Set<string> } {
-  const maskExact = new Set<string>();
-  const maskBare = new Set<string>();
-  for (const m of maskFields) {
-    const clean = m.replace(/\[\]/g, '');
-    if (clean.includes('.')) maskExact.add(clean);
-    else maskBare.add(clean);
-  }
-  return { maskExact, maskBare };
-}
-
-function maskJsonValue(
-  v: unknown,
-  maskExact: Set<string>,
-  maskBare: Set<string>,
-  path: string,
-  depth: number,
-): unknown {
-  if (Array.isArray(v)) {
-    return v.map((e) => maskJsonValue(e, maskExact, maskBare, path, depth));
-  }
-  if (!isPlainRecord(v)) return v;
-  if (depth >= MAX_MASK_DEPTH) return undefined;
-
-  const out: Record<string, unknown> = {};
-  for (const [k, val] of Object.entries(v)) {
-    if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
-    const p = path ? `${path}.${k}` : k;
-    if (maskExact.has(p) || maskBare.has(k)) {
-      out[k] = '[REDACTED]';
-      continue;
-    }
-    const mv = maskJsonValue(val, maskExact, maskBare, p, depth + 1);
-    if (mv !== undefined) out[k] = mv;
-  }
-  return out;
 }
 
 function filterJsonPayload(
@@ -169,8 +128,7 @@ function transformJsonPayload(
     return filterJsonPayload(payload, allowedFields, maskFields);
   }
   if (maskFields && maskFields.length > 0) {
-    const { maskExact, maskBare } = compileMaskRules(maskFields);
-    return maskJsonValue(payload, maskExact, maskBare, '', 0);
+    return maskJsonFields(payload, maskFields);
   }
   return payload;
 }

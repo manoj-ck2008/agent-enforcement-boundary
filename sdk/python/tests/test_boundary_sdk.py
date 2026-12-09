@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -7,6 +8,18 @@ import boundary_sdk as b  # noqa: E402
 
 
 class TestPythonBoundarySdk(unittest.TestCase):
+    def test_tool_mask_fixture(self) -> None:
+        fixture_path = Path(__file__).resolve().parents[3] / "tests/fixtures/tool-mask.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for case in fixture["cases"]:
+            with self.subTest(transform=case["transform"]):
+                boundary = b.Boundary({
+                    "policy_version": "fixture", "default_deny": True, "on_error": "deny",
+                    "rules": [{"id": "lookup", "permit": True, "operation": "lookup", "transform": case["transform"]}],
+                })
+                result = boundary.guard_tool({"tool": "lookup", "principal": "tester"}, lambda _: fixture["input"])
+                self.assertEqual(result["data"], case["expected"])
+
     def test_sql_ast_narrowing_fixes_where_bug_and_preserves_clauses(self) -> None:
         r = b.narrow_select(
             "SELECT DISTINCT c.id, c.name, c.ssn FROM public.customers AS c WHERE c.status = 'active' ORDER BY c.id DESC LIMIT 50 OFFSET 10;",
