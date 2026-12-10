@@ -1,9 +1,25 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { filterRows } from '../core/transform.js';
 import { createBoundary, type PolicyFile } from '../index.js';
 
 describe('dot-path recursive response filtering and masking (Slice 2)', () => {
+  it('applies the shared tool mask fixture through both SDK wrappers', async () => {
+    const fixture = JSON.parse(readFileSync('tests/fixtures/tool-mask.json', 'utf8'));
+    const call = { tool: 'lookup', args: {}, principal: 'tester' };
+    for (const { transform, expected } of fixture.cases) {
+      const boundary = createBoundary({ policy: {
+        policy_version: 'fixture', default_deny: true, on_error: 'deny',
+        rules: [{ id: 'lookup', permit: true, operation: 'lookup', transform }],
+      } });
+      const execute = () => fixture.input;
+      assert.deepEqual((await boundary.guardTool(call, execute)).data, expected);
+      const tools = boundary.guardTools({ lookup: { execute } }, call);
+      assert.deepEqual(await tools.lookup.execute(), expected);
+    }
+  });
+
   it('enforces exact dot-paths without leaking identically named keys in sibling subtrees', () => {
     const rows = [
       {

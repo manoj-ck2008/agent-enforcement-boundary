@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { BoundaryEngine } from '../../../core/engine.js';
 import { Errors } from '../../../core/errors.js';
 import { evaluate, explain, policyHash, validatePolicy } from '../../../core/policy.js';
-import { filterRows } from '../../../core/transform.js';
+import { filterRows, maskJsonFields } from '../../../core/transform.js';
 import { generateEd25519, verifyReceipt } from '../../../core/receipts.js';
 import type { AgentRequest, AuditEvent, Capability, Classification, Evaluation, PolicyFile, Receipt } from '../../../core/types.js';
 import type { LogLevel } from '../../../core/logger.js';
@@ -187,6 +187,10 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
 
       const res = await engine.executeLive<T>(req, async (ctx) => {
         const output = await handler(call.args ?? {});
+        const constraints = ctx.capability.constraints;
+        if (constraints?.allowed_fields === undefined && constraints?.mask_fields?.length) {
+          return { rows: [], raw: maskJsonFields(output, constraints.mask_fields) as T };
+        }
         if (hasFieldConstraints(ctx.capability)) {
           if (Array.isArray(output) && output.every((item) => isPlainRecord(item))) {
             isArrayResult = true;
@@ -219,6 +223,8 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
         } else {
           data = res.raw as T;
         }
+      } else if (res.replayed && res.capability.constraints?.mask_fields?.length) {
+        data = maskJsonFields(res.raw, res.capability.constraints.mask_fields) as T;
       } else if (isArrayResult) {
         data = (res.filtered_rows ?? []) as unknown as T;
       } else if (isObjectResult) {

@@ -194,6 +194,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 interface CompiledAllowlist {
+  maskOnly: boolean;
   hasDotPaths: boolean;
   bareSet: Set<string>;
   exactPaths: Set<string>;
@@ -243,6 +244,7 @@ function compileAllowlist(allowed_fields: string[], opts?: FilterRowsOpts): Comp
   }
 
   return {
+    maskOnly: false,
     hasDotPaths,
     bareSet,
     exactPaths,
@@ -298,11 +300,12 @@ function filterValue(v: unknown, cfg: CompiledAllowlist, removed: Set<string>, p
       continue;
     }
     const p = path ? `${path}.${k}` : k;
-    const isContainer = isPlainObject(val) || (Array.isArray(val) && containsObjectsDeep(val));
-
-    if (!isPathAllowed(p, k, depth, isContainer, cfg)) {
-      removed.add(p);
-      continue;
+    if (!cfg.maskOnly) {
+      const isContainer = isPlainObject(val) || (Array.isArray(val) && containsObjectsDeep(val));
+      if (!isPathAllowed(p, k, depth, isContainer, cfg)) {
+        removed.add(p);
+        continue;
+      }
     }
 
     if (cfg.maskExact.has(p) || cfg.maskBare.has(k)) {
@@ -315,6 +318,12 @@ function filterValue(v: unknown, cfg: CompiledAllowlist, removed: Set<string>, p
     else removed.add(p);
   }
   return out;
+}
+
+export function maskJsonFields(value: unknown, maskFields: string[]): unknown {
+  const cfg = compileAllowlist([], { mask_fields: maskFields });
+  cfg.maskOnly = true;
+  return filterValue(value, cfg, new Set(), '', 0);
 }
 
 export function filterRows(

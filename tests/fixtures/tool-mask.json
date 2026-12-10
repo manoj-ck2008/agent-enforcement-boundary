@@ -1,0 +1,17 @@
+{
+  "input": {"profile": {"phone": "555-0100", "name": "Ada"}, "note": null},
+  "cases": [
+    {
+      "transform": {"mask_fields": ["profile.phone"]},
+      "expected": {"profile": {"phone": "[REDACTED]", "name": "Ada"}, "note": null}
+    },
+    {
+      "transform": {"allowed_fields": ["profile.phone"], "mask_fields": ["profile.phone"]},
+      "expected": {"profile": {"phone": "[REDACTED]"}}
+    },
+    {
+      "transform": {"allowed_fields": [], "mask_fields": ["profile.phone"]},
+      "expected": {}
+    }
+  ]
+}
