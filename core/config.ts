@@ -65,7 +65,7 @@ export function loadBoundaryConfig(path: string): BoundaryConfig {
   if (!existsSync(path)) throw Errors.config(`config file not found: ${path}`);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     throw Errors.config(`config file is not valid JSON: ${path}`);
   }

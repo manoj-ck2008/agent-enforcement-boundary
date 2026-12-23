@@ -15,8 +15,15 @@ export interface PgOpts {
   tenant_value?: string;
 }
 
+export interface PgQueryConfig {
+  text: string;
+  values?: unknown[];
+  name?: string;
+  rowMode?: string;
+}
+
 export interface SqlQueryable<TRow = Record<string, unknown>> {
-  query(text: string, values?: unknown[]): Promise<{ rows: TRow[]; rowCount?: number | null }>;
+  query(textOrConfig: string | PgQueryConfig, values?: unknown[]): Promise<{ rows: TRow[]; rowCount?: number | null }>;
 }
 
 export interface PgGuardContext {
@@ -54,19 +61,23 @@ export function pgFilter(rows: Record<string, unknown>[], allowed_fields: string
 }
 
 export function pgExplain(sql: string, opts: PgOpts): string {
+  validatePgOpts(opts);
   const r = narrowSelect(sql, opts);
+  const tenantNote = opts.tenant_field && opts.tenant_value
+    ? `tenant predicate applied (${opts.tenant_field})`
+    : 'tenant predicate omitted';
   return [
     `original: ${sql}`,
     `effective: ${r.effective_sql}`,
     `removed_fields: ${r.removed_fields.join(',') || '(none)'}`,
-    `proof: fields ⊆ allowed ∧ limit ≤ ${opts.max_rows} ∧ tenant predicate applied`,
+    `proof: fields <= allowed AND limit <= ${opts.max_rows} AND ${tenantNote}`,
   ].join('\n');
 }
 
 /**
  * Wrap any node-postgres (`pg.Pool` / `pg.Client`) or compatible `SqlQueryable`
- * so every `.query(sql, values)` call is AST-narrowed, tenant-scoped, row-filtered,
- * and receipt-signed before returning rows.
+ * so every `.query(sql, values)` or `.query({ text, values })` call is AST-narrowed,
+ * tenant-scoped, row-filtered, and receipt-signed before returning rows.
  */
 export function guardPgPool(
   pool: SqlQueryable,
@@ -74,18 +85,39 @@ export function guardPgPool(
   defaultContext: PgGuardContext,
 ): {
   query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-    sql: string,
-    values?: unknown[],
+    sqlOrConfig: string | PgQueryConfig,
+    valuesOrContext?: unknown[] | Partial<PgGuardContext>,
     overrideContext?: Partial<PgGuardContext>,
   ): Promise<GuardQueryResult & { rows: TRow[]; rowCount: number }>;
 } {
   return {
     async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
-      sql: string,
-      values?: unknown[],
+      sqlOrConfig: string | PgQueryConfig,
+      valuesOrContext?: unknown[] | Partial<PgGuardContext>,
       overrideContext?: Partial<PgGuardContext>,
     ): Promise<GuardQueryResult & { rows: TRow[]; rowCount: number }> {
-      const ctx = { ...defaultContext, ...overrideContext };
+      let sql: string;
+      let values: unknown[] | undefined;
+      let configObj: PgQueryConfig | undefined;
+      let ctxOverride: Partial<PgGuardContext> | undefined = overrideContext;
+
+      if (typeof sqlOrConfig === 'string') {
+        sql = sqlOrConfig;
+        values = Array.isArray(valuesOrContext) ? valuesOrContext : undefined;
+      } else if (sqlOrConfig !== null && typeof sqlOrConfig === 'object' && typeof sqlOrConfig.text === 'string') {
+        configObj = sqlOrConfig;
+        sql = sqlOrConfig.text;
+        values = Array.isArray(sqlOrConfig.values)
+          ? sqlOrConfig.values
+          : (Array.isArray(valuesOrContext) ? valuesOrContext : undefined);
+        if (!Array.isArray(valuesOrContext) && valuesOrContext && typeof valuesOrContext === 'object' && !overrideContext) {
+          ctxOverride = valuesOrContext;
+        }
+      } else {
+        throw Errors.policy('pg adapter query requires a SQL string or { text, values? } config object');
+      }
+
+      const ctx = { ...defaultContext, ...ctxOverride };
       const res = await boundary.guardQuery(
         {
           principal: ctx.principal,
@@ -101,7 +133,9 @@ export function guardPgPool(
           approval_token: ctx.approval_token,
         },
         async (effectiveSql) => {
-          const dbRes = await pool.query(effectiveSql, values);
+          const dbRes = configObj
+            ? await pool.query({ ...configObj, text: effectiveSql, ...(values !== undefined ? { values } : {}) })
+            : await pool.query(effectiveSql, values);
           return (dbRes.rows ?? []) as Record<string, unknown>[];
         },
       );

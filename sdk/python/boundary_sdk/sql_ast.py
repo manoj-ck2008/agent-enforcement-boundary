@@ -86,7 +86,7 @@ class Token:
 def tokenize_sql(sql: str) -> list[Token]:
     if not isinstance(sql, str):
         raise ValueError("refusing: SQL must be a string")
-    if len(sql) > 8192:
+    if len(sql.encode("utf-8")) > 8192:
         raise ValueError("refusing: SQL exceeds 8KB bound")
 
     tokens: list[Token] = []
@@ -798,6 +798,29 @@ def _as_numeric_range(expr: dict) -> tuple[dict, str, float] | None:
 
 
 def _are_overlapping_range_tautology(a: dict, b: dict) -> bool:
+    ca, cb = _canonicalize_cmp(a), _canonicalize_cmp(b)
+    # x != c1 OR x != c2 with distinct non-null literals
+    if (
+        ca["op"] in ("!=", "<>")
+        and cb["op"] in ("!=", "<>")
+        and _same_operand(ca["left"], cb["left"])
+        and ca["right"]["kind"] == "literal"
+        and cb["right"]["kind"] == "literal"
+        and ca["right"]["value_type"] != "null"
+        and cb["right"]["value_type"] != "null"
+        and not _same_cmp_operand(ca["right"], cb["right"])
+    ):
+        return True
+    # x <= c OR x != c  /  x >= c OR x != c
+    for one, other in ((ca, cb), (cb, ca)):
+        if (
+            one["op"] in ("<=", ">=")
+            and other["op"] in ("!=", "<>")
+            and _same_operand(one["left"], other["left"])
+            and _same_cmp_operand(one["right"], other["right"])
+        ):
+            return True
+
     ra, rb = _as_numeric_range(a), _as_numeric_range(b)
     if ra is None or rb is None or not _same_operand(ra[0], rb[0]):
         return False
@@ -1082,6 +1105,10 @@ def narrow_select(
     denied_fields: list[str] | None = None,
     allowed_tables: list[str] | None = None,
 ) -> dict:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError(f"refusing: max_rows must be a positive integer, got {max_rows!r}")
+    if tenant_value is not None and (not isinstance(tenant_field, str) or not tenant_field):
+        raise ValueError("refusing: tenant_value requires a non-empty tenant_field")
     ast = parse_select_ast(sql)
 
     if allowed_tables is not None:

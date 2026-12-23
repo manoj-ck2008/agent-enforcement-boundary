@@ -57,7 +57,7 @@ const SYSTEM_COLUMNS = new Set([
 
 export function tokenizeSql(sql: string): SqlToken[] {
   if (typeof sql !== 'string') throw Errors.transform('refusing: SQL must be a string');
-  if (sql.length > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
+  if (Buffer.byteLength(sql, 'utf8') > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
 
   const tokens: SqlToken[] = [];
   let i = 0;
@@ -1075,6 +1075,32 @@ function asNumericRange(expr: CmpExprAst): { col: OperandAst; op: '<' | '<=' | '
 }
 
 function areOverlappingRangeTautology(a: CmpExprAst, b: CmpExprAst): boolean {
+  const ca = canonicalizeCmp(a);
+  const cb = canonicalizeCmp(b);
+  // x != c1 OR x != c2 with distinct literals c1 !== c2 (true for every non-NULL x)
+  const isNeq = (op: CmpOp) => op === '!=' || op === '<>';
+  if (
+    isNeq(ca.op) &&
+    isNeq(cb.op) &&
+    sameOperand(ca.left, cb.left) &&
+    ca.right.kind === 'literal' &&
+    cb.right.kind === 'literal' &&
+    ca.right.valueType !== 'null' &&
+    cb.right.valueType !== 'null' &&
+    !sameOperand(ca.right, cb.right)
+  ) {
+    return true;
+  }
+  // x <= c OR x != c  /  x >= c OR x != c  (covers c via <=/>= and everything else via !=)
+  const coversClosedAndNeq = (one: CmpExprAst, other: CmpExprAst): boolean =>
+    (one.op === '<=' || one.op === '>=') &&
+    isNeq(other.op) &&
+    sameOperand(one.left, other.left) &&
+    sameOperand(one.right, other.right);
+  if (coversClosedAndNeq(ca, cb) || coversClosedAndNeq(cb, ca)) {
+    return true;
+  }
+
   const ra = asNumericRange(a);
   const rb = asNumericRange(b);
   if (!ra || !rb || !sameOperand(ra.col, rb.col)) return false;

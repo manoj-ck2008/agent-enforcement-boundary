@@ -2,7 +2,7 @@ import { randomUUID, createPublicKey } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { ActionState, AgentRequest, AuditEvent, AuditEventType, Capability, Classification, PolicyFile, Receipt } from './types.js';
 import { assertTransition } from './state-machine.js';
-import { evaluate, policyHash, hashOf } from './policy.js';
+import { evaluate, policyHash, hashOf, validatePolicy } from './policy.js';
 import { resolveIdentity } from './identity.js';
 import { narrowSelect, filterRows, maskJsonFields } from './transform.js';
 import { isClassification, sinkAllowed } from './classification.js';
@@ -37,6 +37,8 @@ export interface EngineOpts {
   store?: BoundaryStore;
   /** Optional dynamic policy provider seam. */
   policyProvider?: PolicyProvider;
+  /** Validate policy schema on engine construction (enabled in createBoundary & CLI). */
+  validatePolicyOnInit?: boolean;
 }
 
 export interface EngineResult {
@@ -48,6 +50,7 @@ export interface EngineResult {
   trace: { from: ActionState; to: ActionState }[];
   reason: string;
   replayed?: boolean;
+  cached_output_omitted?: boolean;
 }
 
 export interface LiveExecutorContext {
@@ -61,6 +64,8 @@ export interface LiveExecutorOutput<T = unknown> {
   rows?: Record<string, unknown>[];
   rowLabels?: Classification[];
   raw?: T;
+  /** Optional canonical payload to hash into receipt.output_hash when `raw` is a non-enumerable handle (e.g. Fetch Response). */
+  outputHashPayload?: unknown;
 }
 
 export interface LiveEngineResult<T = unknown> extends EngineResult {
@@ -104,6 +109,12 @@ export class BoundaryEngine {
   private lastReceiptHash: string | null = null;
 
   constructor(private opts: EngineOpts) {
+    if (opts.validatePolicyOnInit) {
+      const errs = validatePolicy(opts.policy);
+      if (errs.length > 0) {
+        throw Errors.policy(`invalid policy: ${errs.join('; ')}`);
+      }
+    }
     if (opts.store) {
       this.ledger = new EffectLedger({ store: opts.store });
       const head = opts.store.getChainHead();
@@ -160,6 +171,10 @@ export class BoundaryEngine {
     const normalizedAllowlist = allowlist?.map((d) => d.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
     if (normalizedDest && normalizedAllowlist !== undefined && !normalizedAllowlist.includes(normalizedDest)) {
       return `egress denied: ${dest} not in capability destinations [${allowlist!.join(', ')}]`;
+    }
+    const capMax = capability.data_policy?.maximum_classification;
+    if (capMax && !sinkAllowed(dataLabel, capMax)) {
+      return `egress denied: ${dataLabel} data exceeds capability maximum_classification ${capMax}`;
     }
     const listed = !!normalizedDest && normalizedAllowlist !== undefined && normalizedAllowlist.includes(normalizedDest);
     if (!sinkAllowed(dataLabel, sinkMax) && !listed) {
@@ -355,16 +370,22 @@ export class BoundaryEngine {
         sql: effectiveSql ?? normalized.sql ?? null,
         args: normalized.args ?? null,
       });
-      const rec = this.ledger.authorize(effKey, fingerprint);
-      if (rec.stage === 'COMMITTED') {
-        audit('effect', { event: 'effect-replay-bound', effect_id: rec.effect_id, idempotency_key: effKey });
-        replayedEffect = rec;
-      } else if (rec.stage !== 'AUTHORIZED') {
-        // Do NOT mutate an active RESERVED record held by a concurrent in-flight caller
-        throw Errors.effect(`uncertain or in-flight effect state for idempotency_key '${effKey}' (stage=${rec.stage}); recovery required`);
-      } else {
-        this.ledger.reserve(rec);
-        reservedEffect = rec;
+      try {
+        const rec = this.ledger.authorize(effKey, fingerprint);
+        if (rec.stage === 'COMMITTED') {
+          audit('effect', { event: 'effect-replay-bound', effect_id: rec.effect_id, idempotency_key: effKey });
+          replayedEffect = rec;
+        } else if (rec.stage !== 'AUTHORIZED') {
+          // Do NOT mutate an active RESERVED record held by a concurrent in-flight caller
+          throw Errors.effect(`uncertain or in-flight effect state for idempotency_key '${effKey}' (stage=${rec.stage}); recovery required`);
+        } else {
+          this.ledger.reserve(rec);
+          reservedEffect = rec;
+        }
+      } catch (e) {
+        go('EFFECT_COMMIT_ERROR');
+        audit('denial', { decision: 'EFFECT_COMMIT_ERROR', reason: (e as Error).message });
+        throw e;
       }
     }
 
@@ -393,14 +414,54 @@ export class BoundaryEngine {
     backendRows: Record<string, unknown>[],
     rowLabels: Classification[],
     rawOutput?: unknown,
-  ): { state: ActionState; filtered: Record<string, unknown>[]; removedResponseFields: string[]; receipt: Receipt; replayed: boolean } {
+    outputHashPayload?: unknown,
+  ): { state: ActionState; filtered: Record<string, unknown>[]; removedResponseFields: string[]; receipt: Receipt; replayed: boolean; cachedOutputOmitted?: boolean } {
     const { normalized, capability, decision, policyHash: hash, effectiveSql, approvalId, go, audit } = prep;
 
     if (prep.replayedEffect) {
       const cached = prep.replayedEffect.cached_output;
-      const filtered = cached?.filtered_rows ?? [];
-      const removedResponseFields = cached?.removed_response_fields ?? [];
+      const omitted = prep.replayedEffect.cached_output_omitted === true;
       go('OBSERVED');
+      // Re-apply current release rules (field filtering/masking + egress) to cached results without re-executing handler.
+      const allowedFields = capability.constraints?.allowed_fields;
+      const maskFields = capability.constraints?.mask_fields;
+      const isPlainObj = (v: unknown): v is Record<string, unknown> => {
+        if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+        const p = Object.getPrototypeOf(v);
+        return p === Object.prototype || p === null;
+      };
+      let baseRows = cached?.filtered_rows ?? [];
+      if (baseRows.length === 0 && cached?.raw !== undefined && (allowedFields !== undefined || (maskFields && maskFields.length > 0))) {
+        if (Array.isArray(cached.raw) && cached.raw.every(isPlainObj)) {
+          baseRows = cached.raw;
+        } else if (isPlainObj(cached.raw)) {
+          baseRows = [cached.raw];
+        }
+      }
+      let filtered: Record<string, unknown>[];
+      let removedResponseFields: string[];
+      if (allowedFields === undefined && maskFields && maskFields.length > 0) {
+        filtered = baseRows.map((row) => maskJsonFields(row, maskFields) as Record<string, unknown>);
+        removedResponseFields = cached?.removed_response_fields ?? [];
+      } else if (allowedFields !== undefined) {
+        const res = filterRows(baseRows, allowedFields, maskFields ? { mask_fields: maskFields } : undefined);
+        filtered = res.filtered;
+        removedResponseFields = [...new Set([...(cached?.removed_response_fields ?? []), ...res.removed])];
+      } else {
+        filtered = baseRows;
+        removedResponseFields = cached?.removed_response_fields ?? [];
+      }
+      const egressErr = this.checkEgress(
+        normalized.classification!,
+        capability,
+        normalized.destination,
+        normalized.resource,
+        normalized.operation,
+      );
+      if (egressErr) {
+        go('RESPONSE_POLICY_ERROR');
+        throw Errors.dataPolicy(egressErr);
+      }
       go('FILTERED');
       go('COMMITTING');
       go('COMMITTED');
@@ -420,7 +481,7 @@ export class BoundaryEngine {
         policy_hash: hash,
         input_hash: hashOf({ sql: normalized.sql, args: normalized.args }),
         effective_request_hash: hashOf({ sql: effectiveSql }),
-        output_hash: hashValue(cached?.raw !== undefined && filtered.length === 0 ? cached.raw : filtered),
+        output_hash: hashValue(omitted ? { cached_output_omitted: true } : (cached?.raw !== undefined && filtered.length === 0 ? cached.raw : filtered)),
         decision: decision as Receipt['decision'],
         effect_status: 'COMMITTED',
         timestamp: nowIso,
@@ -443,8 +504,8 @@ export class BoundaryEngine {
       this.lastReceiptHash = hashValue(receipt);
       this.opts.store?.setChainHead({ sequence: this.sequence, lastReceiptHash: this.lastReceiptHash });
       go('RECEIPTED');
-      audit('receipt', { decision, effect_status: 'COMMITTED', sequence: receipt.sequence, replayed: true });
-      return { state: prep.state, filtered, removedResponseFields, receipt, replayed: true };
+      audit('receipt', { decision, effect_status: 'COMMITTED', sequence: receipt.sequence, replayed: true, ...(omitted ? { cached_output_omitted: true } : {}) });
+      return { state: prep.state, filtered, removedResponseFields, receipt, replayed: true, ...(omitted ? { cachedOutputOmitted: true } : {}) };
     }
 
     // OBSERVED (F04): session label = max(request label, row labels).
@@ -525,6 +586,10 @@ export class BoundaryEngine {
       this.lastReceiptHash = liveHead.lastReceiptHash;
     }
     const nowIso = new Date().toISOString();
+    const hashTarget =
+      outputHashPayload !== undefined
+        ? outputHashPayload
+        : (rawOutput !== undefined && backendRows.length === 0 ? rawOutput : filtered);
     const unsigned = {
       receipt_version: '1' as const,
       action_id: normalized.action_id,
@@ -535,7 +600,7 @@ export class BoundaryEngine {
       policy_hash: hash,
       input_hash: hashOf({ sql: normalized.sql, args: normalized.args }),
       effective_request_hash: hashOf({ sql: effectiveSql }),
-      output_hash: hashValue(rawOutput !== undefined && backendRows.length === 0 ? rawOutput : filtered),
+      output_hash: hashValue(hashTarget),
       decision: decision as Receipt['decision'],
       effect_status: effectStatus,
       timestamp: nowIso,
@@ -576,6 +641,7 @@ export class BoundaryEngine {
       trace: prep.trace,
       reason: `${prep.reason}; removed_fields=[${prep.removedSqlFields.join(',')}]`,
       replayed: done.replayed,
+      ...(done.cachedOutputOmitted ? { cached_output_omitted: true } : {}),
     };
   }
 
@@ -607,6 +673,7 @@ export class BoundaryEngine {
         trace: prep.trace,
         reason: `${prep.reason}; replayed=true; removed_fields=[${prep.removedSqlFields.join(',')}]`,
         replayed: true,
+        ...(done.cachedOutputOmitted ? { cached_output_omitted: true } : {}),
       };
     }
 
@@ -630,7 +697,7 @@ export class BoundaryEngine {
 
     const rows = execOut.rows ?? [];
     const rowLabels = execOut.rowLabels ?? [];
-    const done = this.observeFilterCommitReceipt(prep, rows, rowLabels, execOut.raw);
+    const done = this.observeFilterCommitReceipt(prep, rows, rowLabels, execOut.raw, execOut.outputHashPayload);
     return {
       state: done.state,
       decision: prep.decision,

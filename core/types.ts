@@ -1,4 +1,4 @@
-// Central domain types. Stable public API for v0.1 — do not break without major bump.
+// Central domain types. Stable public API for v1.0; do not break without a major bump.
 export type Classification = 'PUBLIC' | 'INTERNAL' | 'CONFIDENTIAL' | 'RESTRICTED' | 'SECRET';
 export type EffectType = 'READ' | 'OBSERVE' | 'TRANSFORM' | 'WRITE' | 'SEND' | 'DELETE' | 'EXECUTE' | 'DEPLOY' | 'PAY' | 'MUTATE';
 export type Decision = 'ALLOW' | 'DENY' | 'REQUIRE_APPROVAL' | 'TRANSFORM' | 'REQUIRE_STEP_UP';

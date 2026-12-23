@@ -706,6 +706,9 @@ class Boundary:
         allow_unlisted_http_egress: bool = False,
         max_effects: int = 10_000,
     ) -> None:
+        errs = validate_policy(policy)
+        if errs:
+            raise ValueError(f"invalid policy: {'; '.join(errs)}")
         self.policy = policy
         self.policy_hash = policy_hash(policy)
         self._secret = hmac_secret or os.urandom(32)

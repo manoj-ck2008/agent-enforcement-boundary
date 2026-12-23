@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { BoundaryEngine } from '../../../core/engine.js';
 import { Errors } from '../../../core/errors.js';
 import { evaluate, explain, policyHash, validatePolicy } from '../../../core/policy.js';
@@ -35,6 +35,7 @@ export interface GuardToolResult<T = unknown> {
   removedFields: string[];
   trace: { from: string; to: string }[];
   replayed: boolean;
+  cachedOutputOmitted?: boolean;
 }
 
 export interface GuardQueryRequest {
@@ -66,6 +67,7 @@ export interface GuardFetchResult<TResponse = Response> {
   receipt: Receipt;
   decision: string;
   replayed: boolean;
+  cachedOutputOmitted?: boolean;
 }
 
 export type FetchLike<TResponse = Response> = (
@@ -241,6 +243,7 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
         removedFields: res.removed_response_fields,
         trace: res.trace,
         replayed: res.replayed,
+        ...(res.cached_output_omitted ? { cachedOutputOmitted: true } : {}),
       };
     },
 
@@ -332,32 +335,73 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
           if (new URL(currentUrl).origin !== new URL(nextUrl).origin) {
             currentHeaders = {};
           }
+          let nextMethod = currentMethod;
           if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
-            currentMethod = 'GET';
+            nextMethod = 'GET';
             body = undefined;
           }
+          if (nextMethod !== currentMethod) {
+            const hopReq: AgentRequest = {
+              ...ctx.request,
+              operation: `http.${nextMethod.toLowerCase()}`,
+              destination: nextHost,
+              args: { url: nextUrl, headers: currentHeaders, body: body ?? null },
+            };
+            const hopEval = opts.policyProvider
+              ? opts.policyProvider.evaluate(opts.policy, hopReq)
+              : evaluate(opts.policy, hopReq);
+            if (hopEval.decision !== 'ALLOW' && hopEval.decision !== 'TRANSFORM') {
+              throw Errors.auth(`redirect method change (${currentMethod} -> ${nextMethod}) denied: ${hopEval.reason}`);
+            }
+            const hopAllow = hopEval.capability?.egress?.allowed_destinations?.map((d) =>
+              d.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''),
+            );
+            if (hopAllow !== undefined && !hopAllow.includes(nextHost)) {
+              throw Errors.dataPolicy(`egress denied on redirect after method change: ${nextHost} not allowed`);
+            }
+            if (hopAllow === undefined && !opts.allowUnlistedHttpEgress) {
+              throw Errors.dataPolicy(`egress denied on redirect after method change: ${nextHost} requires explicit allowlist`);
+            }
+          }
+          currentMethod = nextMethod;
           currentUrl = nextUrl;
           response = await runner(currentUrl, { method: currentMethod, headers: currentHeaders, body, redirect: 'manual' });
         }
 
         const effType = ctx.capability.effects?.type ?? 'READ';
         const isWrite = effType !== 'READ' && effType !== 'OBSERVE';
-        if (isWrite && isFetchResponseLike(response)) {
+        if (isFetchResponseLike(response)) {
           const hdrs: Record<string, string> = {};
           if (response.headers && typeof response.headers.forEach === 'function') {
             response.headers.forEach((v, k) => {
               hdrs[k] = v;
             });
           }
-          const bodyText = await response.clone().text();
-          const snap: SerializedHttpResponse = {
-            __boundary_http_snapshot: true,
-            status: response.status,
-            statusText: response.statusText,
-            headers: hdrs,
-            bodyText,
+          if (isWrite) {
+            const bodyText = await response.clone().text();
+            const snap: SerializedHttpResponse = {
+              __boundary_http_snapshot: true,
+              status: response.status,
+              statusText: response.statusText,
+              headers: hdrs,
+              bodyText,
+            };
+            return { rows: [], raw: snap };
+          }
+          const cloned = response.clone();
+          const bodySha = typeof cloned.arrayBuffer === 'function'
+            ? createHash('sha256').update(Buffer.from(await cloned.arrayBuffer())).digest('hex')
+            : createHash('sha256').update(await cloned.text(), 'utf8').digest('hex');
+          return {
+            rows: [],
+            raw: response,
+            outputHashPayload: {
+              status: response.status,
+              statusText: response.statusText,
+              headers: hdrs,
+              body_sha256: bodySha,
+            },
           };
-          return { rows: [], raw: snap };
         }
 
         return { rows: [], raw: response };
@@ -372,6 +416,7 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
         receipt: res.receipt!,
         decision: res.decision,
         replayed: res.replayed,
+        ...(res.cached_output_omitted ? { cachedOutputOmitted: true } : {}),
       };
     },
 
