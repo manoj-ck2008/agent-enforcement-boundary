@@ -34,12 +34,119 @@ METADATA_HOSTS = {
 }
 
 
-def canonical(v: Any) -> str:
-    if v is None or not isinstance(v, (dict, list)):
-        return json.dumps(v, sort_keys=True, separators=(",", ":"))
+MAX_BODY_BYTES = 64 * 1024
+ALLOWED_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+ALLOWED_EFFECTS = {"READ", "OBSERVE", "TRANSFORM", "WRITE", "SEND", "DELETE", "EXECUTE", "DEPLOY", "PAY", "MUTATE"}
+PRINCIPAL_RE = re.compile(r"^[A-Za-z0-9._:@=-]+$")
+CREDENTIAL_HEADER_RE = re.compile(r"^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)$", re.I)
+
+
+def canonical(v: Any, _seen: set[int] | None = None) -> str:
+    if v is None or isinstance(v, (bool, str)):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+            raise ValueError(f"non-finite number cannot be canonicalized: {v}")
+        return json.dumps(0 if v == 0 else v, allow_nan=False)
+    if _seen is None:
+        _seen = set()
+    obj_id = id(v)
+    if obj_id in _seen:
+        raise ValueError("circular reference cannot be canonicalized")
     if isinstance(v, list):
-        return "[" + ",".join(canonical(x) for x in v) + "]"
-    return "{" + ",".join(f"{json.dumps(k)}:{canonical(v[k])}" for k in sorted(v)) + "}"
+        _seen.add(obj_id)
+        try:
+            return "[" + ",".join(canonical(x, _seen) for x in v) + "]"
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(v, dict):
+        _seen.add(obj_id)
+        try:
+            parts = []
+            for k in sorted(v):
+                parts.append(f"{json.dumps(k, ensure_ascii=False)}:{canonical(v[k], _seen)}")
+            return "{" + ",".join(parts) + "}"
+        finally:
+            _seen.discard(obj_id)
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def match_glob(pattern: str, value: str) -> bool:
+    """Linear two-pointer `*` wildcard matcher with zero backtracking (ReDoS-immune)."""
+    if pattern == "*":
+        return True
+    if "*" not in pattern:
+        return pattern == value
+    pi = vi = 0
+    star_idx = -1
+    match_idx = 0
+    while vi < len(value):
+        if pi < len(pattern) and pattern[pi] == value[vi]:
+            pi += 1
+            vi += 1
+        elif pi < len(pattern) and pattern[pi] == "*":
+            star_idx = pi
+            match_idx = vi
+            pi += 1
+        elif star_idx != -1:
+            pi = star_idx + 1
+            match_idx += 1
+            vi = match_idx
+        else:
+            return False
+    while pi < len(pattern) and pattern[pi] == "*":
+        pi += 1
+    return pi == len(pattern)
+
+
+def validate_principal_id(pid: str) -> None:
+    if not isinstance(pid, str) or not pid or len(pid) > 256:
+        raise ValueError("principal.id is invalid")
+    if any(ord(c) < 32 or ord(c) == 127 for c in pid):
+        raise ValueError("principal.id contains control characters")
+    if pid != "*" and not PRINCIPAL_RE.match(pid):
+        raise ValueError(f"principal.id contains unsafe characters: {pid[:64]}")
+
+
+def validate_tenant(tenant: str) -> None:
+    if not isinstance(tenant, str) or not tenant or len(tenant) > 128:
+        raise ValueError("principal.tenant is invalid")
+    if any(ord(c) < 32 or ord(c) == 127 or c in "'\";\\" for c in tenant):
+        raise ValueError("principal.tenant contains unsafe characters")
+
+
+def validate_policy(policy: dict) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(policy, dict):
+        return ["policy MUST be an object"]
+    if not policy.get("policy_version"):
+        errs.append("policy_version is required")
+    if policy.get("default_deny") is not None and not isinstance(policy["default_deny"], bool):
+        errs.append("default_deny MUST be boolean")
+    if policy.get("on_error") is not None and policy["on_error"] not in ("deny", "allow"):
+        errs.append("on_error MUST be deny|allow")
+    rules = policy.get("rules")
+    if not isinstance(rules, list) or len(rules) == 0:
+        errs.append("at least one rule is required")
+        return errs
+    seen_ids: set[str] = set()
+    for r in rules:
+        if not isinstance(r, dict):
+            errs.append("rule MUST be an object")
+            continue
+        rid = r.get("id")
+        if not isinstance(rid, str) or not rid:
+            errs.append("rule.id is required (non-empty string)")
+        elif rid in seen_ids:
+            errs.append(f"duplicate rule id {rid}")
+        else:
+            seen_ids.add(rid)
+        if not isinstance(r.get("permit"), bool):
+            errs.append(f"rule {rid}: permit MUST be boolean")
+        eff = r.get("effects")
+        if eff is not None and eff not in ALLOWED_EFFECTS:
+            errs.append(f"rule {rid}: invalid effects {eff}")
+    return errs
 
 
 def sha256_hex(s: str) -> str:
@@ -50,37 +157,117 @@ def policy_hash(policy: dict) -> str:
     return sha256_hex(canonical(policy))
 
 
-def _matches(rule: dict, req: dict) -> bool:
-    if rule.get("principal") not in (None, "*", req.get("principal", {}).get("id")):
+def _get_arg_path(args: dict | None, path: str) -> tuple[bool, Any]:
+    if not isinstance(args, dict):
+        return (False, None)
+    cur: Any = args
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return (False, None)
+        cur = cur[part]
+    return (True, cur)
+
+
+def _to_comparable_number(val: Any, coerce_numeric_strings: bool) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+            return None
+        return float(val)
+    if coerce_numeric_strings and isinstance(val, str):
+        trimmed = val.strip()
+        if re.fullmatch(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?", trimmed):
+            n = float(trimmed)
+            if n == n and n not in (float("inf"), float("-inf")):
+                return n
+    return None
+
+
+def _match_arg_predicate(found: bool, val: Any, pred: Any, is_forbid: bool) -> bool:
+    if not found:
         return False
-    if rule.get("operation") not in (None, "*", req.get("operation")):
+    if not isinstance(pred, dict):
+        return bool(val == pred and type(val) is type(pred))
+    if "eq" in pred and val != pred["eq"]:
+        return False
+    if "ne" in pred and val == pred["ne"]:
+        return False
+    if "in" in pred and val not in pred["in"]:
+        return False
+    num = _to_comparable_number(val, is_forbid)
+    if "gt" in pred and (num is None or not (num > pred["gt"])):
+        return False
+    if "gte" in pred and (num is None or not (num >= pred["gte"])):
+        return False
+    if "lt" in pred and (num is None or not (num < pred["lt"])):
+        return False
+    if "lte" in pred and (num is None or not (num <= pred["lte"])):
+        return False
+    return True
+
+
+def _matches(rule: dict, req: dict) -> bool:
+    principal_id = (req.get("principal") or {}).get("id", "")
+    if rule.get("principal") and not match_glob(rule["principal"], principal_id):
+        return False
+    if rule.get("resource") and not match_glob(rule["resource"], req.get("resource", "")):
+        return False
+    if rule.get("operation") and not match_glob(rule["operation"], req.get("operation", "")):
         return False
     when = rule.get("when", {}) or {}
     if when.get("purpose") and when["purpose"] != req.get("purpose"):
         return False
-    if when.get("classification_lte") and req.get("classification"):
+    if when.get("tenant") and when["tenant"] != (req.get("principal") or {}).get("tenant", "default"):
+        return False
+    if when.get("classification_lte"):
+        cls = req.get("classification")
         order = {c: i for i, c in enumerate(CLASS_ORDER)}
-        if order.get(req["classification"], 9) > order.get(when["classification_lte"], 9):
+        if not cls or cls not in order or when["classification_lte"] not in order:
             return False
+        if order[cls] > order[when["classification_lte"]]:
+            return False
+    when_args = when.get("args")
+    if isinstance(when_args, dict):
+        is_forbid = not rule.get("permit")
+        for k, pred in when_args.items():
+            found, val = _get_arg_path(req.get("args"), k)
+            if not _match_arg_predicate(found, val, pred, is_forbid):
+                return False
     return True
 
 
 def evaluate(policy: dict, req: dict) -> dict:
     matched, unmatched, permit = [], [], None
-    for r in policy.get("rules", []):
-        if _matches(r, req):
-            matched.append(r["id"])
-            if not r.get("permit"):
-                return {
-                    "decision": "DENY",
-                    "matched": matched,
-                    "unmatched": unmatched,
-                    "reason": f"forbid rule {r['id']} matched (forbid-wins)",
-                }
-            if permit is None:
-                permit = r
-        else:
-            unmatched.append(r["id"])
+    try:
+        for r in policy.get("rules", []):
+            if _matches(r, req):
+                matched.append(r["id"])
+                if not r.get("permit"):
+                    return {
+                        "decision": "DENY",
+                        "matched": matched,
+                        "unmatched": unmatched,
+                        "reason": f"forbid rule {r['id']} matched (forbid-wins)",
+                    }
+                if permit is None:
+                    permit = r
+            else:
+                unmatched.append(r["id"])
+    except Exception as exc:
+        if policy.get("on_error", "deny") == "allow":
+            return {
+                "decision": "ALLOW",
+                "matched": matched,
+                "unmatched": unmatched,
+                "reason": f"policy engine error fail-open (explicit): {exc}",
+            }
+        return {
+            "decision": "DENY",
+            "matched": matched,
+            "unmatched": unmatched,
+            "reason": f"policy engine error fail-closed (I8): {exc}",
+        }
     if permit is None:
         return {
             "decision": "DENY",
@@ -179,13 +366,23 @@ def _is_path_allowed(path: str, key: str, depth: int, is_container: bool, cfg: d
     return False
 
 
+_SENTINEL = object()
+
+
 def _filter_value(v: Any, cfg: dict, depth: int, path: str) -> Any:
+    if depth >= MAX_FILTER_DEPTH:
+        if isinstance(v, (dict, list)):
+            return _SENTINEL
+        return v
     if isinstance(v, list):
-        return [_filter_value(e, cfg, depth, path) for e in v]
+        out_list = []
+        for e in v:
+            fe = _filter_value(e, cfg, depth + 1, path)
+            if fe is not _SENTINEL:
+                out_list.append(fe)
+        return out_list
     if not isinstance(v, dict):
         return v
-    if depth >= MAX_FILTER_DEPTH:
-        return None
     out = {}
     for k, val in v.items():
         if k in FORBIDDEN_PROTO_KEYS:
@@ -199,7 +396,7 @@ def _filter_value(v: Any, cfg: dict, depth: int, path: str) -> Any:
             out[k] = cfg["mask_value"]
             continue
         fv = _filter_value(val, cfg, depth + 1, p)
-        if fv is not None or (cfg["mask_only"] and val is None):
+        if fv is not _SENTINEL:
             out[k] = fv
     return out
 
@@ -218,7 +415,8 @@ def filter_rows(
         if not isinstance(r, dict):
             out.append({})
             continue
-        out.append(_filter_value(r, cfg, 0, ""))
+        fv = _filter_value(r, cfg, 0, "")
+        out.append({} if fv is _SENTINEL else fv)
     return out
 
 
@@ -303,14 +501,40 @@ def check_ssrf(url: str, allow_private: bool = False) -> None:
             if _is_blocked_ipv4(ip.ipv4_mapped, allow_private):
                 raise ValueError(f"SSRF denied: IPv4-mapped IPv6 {host}")
             return
+        # SIIT IPv4-translated ::ffff:0:0:0/96
+        if ip in ipaddress.ip_network("::ffff:0:0:0/96"):
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_blocked_ipv4(embedded, allow_private):
+                raise ValueError(f"SSRF denied: SIIT IPv6 {host}")
+            return
+        # IPv4-compatible ::/96 (excluding :: and ::1)
+        if int(ip) > 1 and ip in ipaddress.ip_network("::/96"):
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_blocked_ipv4(embedded, allow_private):
+                raise ValueError(f"SSRF denied: IPv4-compatible IPv6 {host}")
+            return
         if ip.sixtofour is not None and _is_blocked_ipv4(ip.sixtofour, allow_private):
             raise ValueError(f"SSRF denied: 6to4 IPv6 {host}")
-        # NAT64 64:ff9b::/96
+        # NAT64 64:ff9b::/96 and local NAT64 64:ff9b:1::/48
         if ip in ipaddress.ip_network("64:ff9b::/96"):
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
             if _is_blocked_ipv4(embedded, allow_private):
                 raise ValueError(f"SSRF denied: NAT64 IPv6 {host}")
-        if not allow_private and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            return
+        if not allow_private and ip in ipaddress.ip_network("64:ff9b:1::/48"):
+            raise ValueError(f"SSRF denied: local NAT64 IPv6 {host}")
+        if not allow_private and ip in ipaddress.ip_network("2001::/32"):
+            raise ValueError(f"SSRF denied: Teredo IPv6 {host}")
+        if not allow_private and (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+            or ip in ipaddress.ip_network("100::/64")
+            or ip in ipaddress.ip_network("fec0::/10")
+        ):
             raise ValueError(f"SSRF denied: reserved/private IPv6 {host}")
 
 
@@ -326,21 +550,35 @@ def _parse_iso_ts(v: str | None) -> datetime | None:
         return None
 
 
+def _field_covered_by_parent(child_field: str, parent_fields: list[str]) -> bool:
+    cf = child_field.replace("[]", "").lower()
+    for raw_p in parent_fields:
+        pf = raw_p.replace("[]", "").lower()
+        if pf == cf:
+            return True
+        if pf.endswith(".*"):
+            prefix = pf[:-2]
+            if cf == prefix or cf.startswith(f"{prefix}."):
+                return True
+    return False
+
+
 def is_attenuated(child: dict, parent: dict) -> bool:
     c_constraints = child.get("constraints") or {}
     p_constraints = parent.get("constraints") or {}
-    cf = set(c_constraints.get("allowed_fields") or [])
-    pf = set(p_constraints.get("allowed_fields") or [])
-    if cf and pf and not cf.issubset(pf):
-        return False
-    if not cf and pf:
-        return False
-    ct = {t.lower() for t in (c_constraints.get("allowed_tables") or [])}
-    pt = {t.lower() for t in (p_constraints.get("allowed_tables") or [])}
-    if c_constraints.get("allowed_tables") and p_constraints.get("allowed_tables"):
-        if not ct.issubset(pt):
+    c_fields = c_constraints.get("allowed_fields")
+    p_fields = p_constraints.get("allowed_fields")
+    if c_fields is not None and p_fields is not None:
+        if not all(_field_covered_by_parent(f, p_fields) for f in c_fields):
             return False
-    elif not c_constraints.get("allowed_tables") and p_constraints.get("allowed_tables"):
+    elif c_fields is None and p_fields is not None:
+        return False
+    c_tables = c_constraints.get("allowed_tables")
+    p_tables = p_constraints.get("allowed_tables")
+    if c_tables is not None and p_tables is not None:
+        if not {t.lower() for t in c_tables}.issubset({t.lower() for t in p_tables}):
+            return False
+    elif c_tables is None and p_tables is not None:
         return False
     p_denied = {f.lower() for f in (p_constraints.get("denied_fields") or [])}
     c_denied = {f.lower() for f in (c_constraints.get("denied_fields") or [])}
@@ -358,9 +596,9 @@ def is_attenuated(child: dict, parent: dict) -> bool:
         if not {f.lower() for f in c_aff}.issubset({f.lower() for f in p_aff}):
             return False
     order = {c: i for i, c in enumerate(CLASS_ORDER)}
-    if order.get((child.get("data_policy") or {}).get("maximum_classification", "SECRET"), 9) > order.get(
-        (parent.get("data_policy") or {}).get("maximum_classification", "SECRET"), 9
-    ):
+    c_class = (child.get("data_policy") or {}).get("maximum_classification", "SECRET")
+    p_class = (parent.get("data_policy") or {}).get("maximum_classification", "SECRET")
+    if c_class not in order or p_class not in order or order[c_class] > order[p_class]:
         return False
     c_max_rows = c_constraints.get("max_rows")
     p_max_rows = p_constraints.get("max_rows")
@@ -368,9 +606,13 @@ def is_attenuated(child: dict, parent: dict) -> bool:
         return False
     cd = (child.get("egress") or {}).get("allowed_destinations")
     pd = (parent.get("egress") or {}).get("allowed_destinations")
-    if cd and pd and not set(cd).issubset(set(pd)):
+    if cd is not None and pd is not None:
+        pd_norm = {d.lower().rstrip(".") for d in pd}
+        if not all(d.lower().rstrip(".") in pd_norm for d in cd):
+            return False
+    elif cd is not None and pd is None:
         return False
-    if cd and not pd:
+    elif cd is None and pd is not None:
         return False
     cp = (child.get("purpose") or {}).get("id")
     pp = (parent.get("purpose") or {}).get("id")
@@ -438,17 +680,49 @@ def verify_receipt_offline(receipt: dict, *, secret: bytes | None = None) -> boo
     return datetime.now(timezone.utc) <= exp
 
 
+def verify_receipt_chain(receipts: list[dict], *, secret: bytes | None = None) -> dict:
+    """Verify integrity and continuity of an ordered HMAC-SHA256 receipt chain."""
+    if not isinstance(receipts, list):
+        return {"valid": False, "broken_at_index": 0, "reason": "receipts must be a list"}
+    for i, r in enumerate(receipts):
+        if not verify_receipt_offline(r, secret=secret):
+            return {"valid": False, "broken_at_index": i, "reason": f"receipt signature or expiry invalid at index {i}"}
+        if r.get("sequence") != i:
+            return {"valid": False, "broken_at_index": i, "reason": f"sequence mismatch at index {i}"}
+        expected_prev = None if i == 0 else sha256_hex(canonical(receipts[i - 1]))
+        if r.get("prev_receipt_hash") != expected_prev:
+            return {"valid": False, "broken_at_index": i, "reason": f"prev_receipt_hash mismatch at index {i}"}
+    return {"valid": True}
+
+
 class Boundary:
     """High-level Python enforcement boundary mirroring TS createBoundary()."""
 
-    def __init__(self, policy: dict, *, hmac_secret: bytes | None = None, allow_unlisted_http_egress: bool = False) -> None:
+    def __init__(
+        self,
+        policy: dict,
+        *,
+        hmac_secret: bytes | None = None,
+        allow_unlisted_http_egress: bool = False,
+        max_effects: int = 10_000,
+    ) -> None:
         self.policy = policy
         self.policy_hash = policy_hash(policy)
         self._secret = hmac_secret or os.urandom(32)
         self._allow_unlisted_http = allow_unlisted_http_egress
+        self._max_effects = max_effects
         self._effects: dict[str, dict] = {}
         self._sequence = 0
         self._last_receipt_hash: str | None = None
+
+    def _evict_effects_if_full(self) -> None:
+        if len(self._effects) < self._max_effects:
+            return
+        for k, rec in list(self._effects.items()):
+            if rec["stage"] in ("COMMITTED", "FAILED"):
+                del self._effects[k]
+                return
+        raise ValueError("effect ledger capacity exhausted by uncommitted records")
 
     def _sign_receipt(self, unsigned: dict) -> dict:
         payload = canonical(unsigned).encode("utf-8")
@@ -461,7 +735,12 @@ class Boundary:
     def verify_receipt(self, receipt: dict) -> bool:
         return verify_receipt_offline(receipt, secret=self._secret)
 
+    def verify_receipt_chain(self, receipts: list[dict]) -> dict:
+        return verify_receipt_chain(receipts, secret=self._secret)
+
     def _check_policy_and_effect(self, req: dict) -> tuple[dict, dict, str, dict | None]:
+        validate_principal_id(req["principal"]["id"])
+        validate_tenant(req["principal"].get("tenant", "default"))
         ev = evaluate(self.policy, req)
         if ev["decision"] in ("DENY", "REQUIRE_APPROVAL"):
             raise ValueError(ev["reason"])
@@ -472,8 +751,11 @@ class Boundary:
         fp = sha256_hex(canonical({
             "principal": req["principal"]["id"],
             "tenant": req["principal"].get("tenant", "default"),
+            "purpose": req.get("purpose"),
             "resource": req["resource"],
             "operation": req["operation"],
+            "destination": req.get("destination"),
+            "classification": req.get("classification"),
             "sql": req.get("sql"),
             "args": req.get("args"),
         }))
@@ -485,6 +767,7 @@ class Boundary:
                 raise ValueError(f"concurrent or incomplete effect state for '{eff_key}'")
             return ev, rule, eff_key, rec
         if is_write:
+            self._evict_effects_if_full()
             self._effects[eff_key] = {"stage": "RESERVED", "fingerprint": fp, "effect_id": str(uuid.uuid4())}
         return ev, rule, eff_key, None
 
@@ -523,6 +806,11 @@ class Boundary:
                 data = filter_rows([raw], allowed, mask_fields=mask)[0]
             elif allowed is not None and isinstance(raw, list) and all(isinstance(x, dict) for x in raw):
                 data = filter_rows(raw, allowed, mask_fields=mask)
+            elif allowed is not None and isinstance(raw, list) and any(isinstance(x, dict) for x in raw):
+                data = [
+                    filter_rows([x], allowed, mask_fields=mask)[0] if isinstance(x, dict) else x
+                    for x in raw
+                ]
             else:
                 data = raw
             if is_write:
@@ -565,21 +853,44 @@ class Boundary:
             "classification": req_in.get("classification", "INTERNAL"),
             "idempotency_key": req_in.get("idempotency_key"),
         }
-        ev, rule, _eff_key, _replay = self._check_policy_and_effect(req)
+        ev, rule, eff_key, replay = self._check_policy_and_effect(req)
+        is_write = rule.get("effects", "READ") not in ("READ", "OBSERVE")
         tf = rule.get("transform") or {}
         tenant_field = "" if tf.get("tenant_mode") == "none" else tf.get("tenant_field", "tenant")
-        narrowed = narrow_select(
-            req["sql"],
-            tf.get("allowed_fields", []),
-            tf.get("max_rows", 25),
-            req["principal"]["tenant"] if tenant_field else None,
-            tenant_field=tenant_field,
-            allowed_filter_fields=tf.get("allowed_filter_fields"),
-            denied_fields=tf.get("denied_fields"),
-            allowed_tables=tf.get("allowed_tables"),
-        )
-        raw_rows = executor(narrowed["effective_sql"])
-        rows = filter_rows(raw_rows, tf.get("allowed_fields", []), mask_fields=tf.get("mask_fields"))
+        try:
+            narrowed = narrow_select(
+                req["sql"],
+                tf.get("allowed_fields", []),
+                tf.get("max_rows", 25),
+                req["principal"]["tenant"] if tenant_field else None,
+                tenant_field=tenant_field,
+                allowed_filter_fields=tf.get("allowed_filter_fields"),
+                denied_fields=tf.get("denied_fields"),
+                allowed_tables=tf.get("allowed_tables"),
+            )
+        except Exception:
+            if is_write and eff_key in self._effects and replay is None:
+                self._effects[eff_key]["stage"] = "FAILED"
+            raise
+        if replay is not None:
+            rows = replay["cached_data"]
+            effect_status = "COMMITTED"
+            replayed = True
+        else:
+            try:
+                raw_rows = executor(narrowed["effective_sql"])
+            except Exception:
+                if is_write and eff_key in self._effects:
+                    self._effects[eff_key]["stage"] = "FAILED"
+                raise
+            rows = filter_rows(raw_rows, tf.get("allowed_fields", []), mask_fields=tf.get("mask_fields"))
+            if is_write:
+                self._effects[eff_key]["stage"] = "COMMITTED"
+                self._effects[eff_key]["cached_data"] = rows
+                effect_status = "COMMITTED"
+            else:
+                effect_status = "READ_COMMITTED"
+            replayed = False
         now = datetime.now(timezone.utc)
         receipt = self._sign_receipt({
             "receipt_version": "1",
@@ -593,7 +904,7 @@ class Boundary:
             "effective_request_hash": sha256_hex(canonical({"sql": narrowed["effective_sql"]})),
             "output_hash": sha256_hex(canonical(rows)),
             "decision": ev["decision"],
-            "effect_status": "READ_COMMITTED",
+            "effect_status": effect_status,
             "timestamp": now.isoformat(),
             "expires_at": (now + timedelta(hours=24)).isoformat(),
             "sequence": self._sequence,
@@ -605,35 +916,51 @@ class Boundary:
             "removed_fields": narrowed["removed_fields"],
             "receipt": receipt,
             "decision": ev["decision"],
+            "replayed": replayed,
         }
 
     def guard_fetch(self, req_in: dict, fetch_impl: Callable[[str, dict], Any]) -> dict:
         url = req_in["url"]
         check_ssrf(url, req_in.get("allow_private", False))
         parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().strip("[]").rstrip(".")
         method = req_in["method"].upper()
+        if method not in ALLOWED_HTTP_METHODS:
+            raise ValueError(f"HTTP method denied: {req_in['method']}")
+        raw_headers = dict(req_in.get("headers") or {})
+        for k in raw_headers:
+            if CREDENTIAL_HEADER_RE.match(k):
+                raise ValueError(f"HTTP header denied (credential must use broker): {k}")
+            if k.lower().startswith("x-mcp-"):
+                raise ValueError(f"HTTP header denied (tool-injected): {k}")
+        body = req_in.get("body")
+        if body is not None:
+            encoded = body if isinstance(body, str) else json.dumps(body)
+            if len(encoded.encode("utf-8")) > MAX_BODY_BYTES:
+                raise ValueError("HTTP body exceeds 64KB bound")
         req = {
             "action_id": f"http-{uuid.uuid4()}",
             "principal": {"type": "agent", "id": req_in["principal"], "tenant": req_in.get("tenant", "default")},
             "purpose": req_in.get("purpose"),
             "resource": "http-endpoint",
             "operation": f"http.{method.lower()}",
-            "args": {"url": url, "headers": req_in.get("headers") or {}, "body": req_in.get("body")},
-            "destination": parsed.hostname,
-            "classification": "INTERNAL",
+            "args": {"url": url, "headers": raw_headers, "body": body},
+            "destination": host,
+            "classification": req_in.get("classification", "INTERNAL"),
             "idempotency_key": req_in.get("idempotency_key"),
         }
         ev, rule, eff_key, replay = self._check_policy_and_effect(req)
         is_write = rule.get("effects", "READ") not in ("READ", "OBSERVE")
         allowed_dests = (rule.get("egress") or {}).get("allowed_destinations")
-        if allowed_dests is None and not self._allow_unlisted_http:
+        norm_dests = [d.lower().strip("[]").rstrip(".") for d in allowed_dests] if allowed_dests is not None else None
+        if norm_dests is None and not self._allow_unlisted_http:
             if is_write and eff_key in self._effects and replay is None:
                 self._effects[eff_key]["stage"] = "FAILED"
             raise ValueError("egress denied: outbound HTTP requires explicit egress.allowed_destinations")
-        if allowed_dests is not None and parsed.hostname not in allowed_dests:
+        if norm_dests is not None and host not in norm_dests:
             if is_write and eff_key in self._effects and replay is None:
                 self._effects[eff_key]["stage"] = "FAILED"
-            raise ValueError(f"egress denied: {parsed.hostname} not in {allowed_dests}")
+            raise ValueError(f"egress denied: {host} not in {allowed_dests}")
 
         if replay is not None:
             response = replay["cached_data"]
