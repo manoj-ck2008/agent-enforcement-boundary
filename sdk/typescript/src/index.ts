@@ -1,6 +1,7 @@
 // TypeScript SDK: drop-in runtime guard + policy/transform/receipt primitives.
 // Mirrors Python SDK semantics; contract tests in tests/sdk-contract.test.ts.
 export type {
+  Principal,
   Capability,
   PolicyFile,
   PolicyRule,
@@ -54,6 +55,7 @@ export {
   defaultExpiry,
   hashValue,
   type VerifyReceiptOpts,
+  type VerifyReceiptChainOpts,
   type ReceiptChainVerification,
 } from '../../../core/receipts.js';
 export {
@@ -99,6 +101,7 @@ export {
   validatePgOpts,
   guardPgPool,
   type PgOpts,
+  type PgQueryConfig,
   type SqlQueryable,
   type PgGuardContext,
 } from '../../../adapters/postgres.js';

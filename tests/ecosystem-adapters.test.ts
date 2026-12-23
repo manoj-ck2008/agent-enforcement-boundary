@@ -4,9 +4,13 @@ import {
   BoundaryError,
   createBoundary,
   createMcpToolGuard,
+  delegate,
+  delegatedPrincipal,
   guardPgPool,
   guardToolMap,
+  pgExplain,
   type PolicyFile,
+  type Principal,
 } from '../index.js';
 
 const ADAPTER_POLICY: PolicyFile = {
@@ -195,5 +199,49 @@ describe('structural ecosystem adapters: MCP, Postgres pg, Vercel AI SDK (Slice 
     });
     const out2 = await directWrapped.searchCustomer.execute!({ query: 'grace' });
     assert.deepEqual(out2, { id: 'match-grace', profile: { name: '[REDACTED]' } });
+  });
+
+  it('guardPgPool supports QueryConfig objects, pgExplain validates options, and delegate honors delegateId & Principal typing', async () => {
+    const boundary = createBoundary({ policy: ADAPTER_POLICY });
+    const received: unknown[] = [];
+    const fakePool = {
+      async query(textOrCfg: unknown) {
+        received.push(textOrCfg);
+        return { rows: [{ id: 7, name: 'Grace', status: 'active', ssn: 'drop' }], rowCount: 1 };
+      },
+    };
+    const db = guardPgPool(fakePool, boundary, {
+      principal: 'support-agent',
+      tenant: 'acme',
+      purpose: 'customer-support',
+    });
+    const res = await db.query({ text: 'SELECT * FROM customers WHERE status = $1', values: ['active'], name: 'q_active' });
+    assert.deepEqual(res.rows, [{ id: 7, name: 'Grace', status: 'active' }]);
+    assert.equal((received[0] as { name?: string }).name, 'q_active');
+    await assert.rejects(() => db.query({ text: 123 as never }), /config object/i);
+
+    assert.throws(() => pgExplain('SELECT id FROM t', { allowed_fields: [], max_rows: 5 }), /non-empty/);
+    assert.ok(pgExplain('SELECT id FROM t', { allowed_fields: ['id'], max_rows: 5 }).includes('tenant predicate omitted'));
+    assert.ok(
+      pgExplain('SELECT id FROM t', { allowed_fields: ['id'], max_rows: 5, tenant_field: 'org_id', tenant_value: 'acme' }).includes(
+        'tenant predicate applied (org_id)',
+      ),
+    );
+
+    const p: Principal = delegatedPrincipal('parent-agent', 'child-agent', ['root-agent'], 'acme');
+    assert.equal(p.type, 'agent');
+    assert.equal(p.tenant, 'acme');
+    assert.deepEqual(p.delegated_from, ['root-agent', 'parent-agent']);
+
+    const cap = {
+      capability_version: '1' as const,
+      id: 'c1',
+      principal: { type: 'agent', id: 'parent-agent' },
+      resource: { type: 'customer', scope: { tenant: 'acme' } },
+      operation: { type: 'search' },
+      effects: { type: 'READ' as const },
+    };
+    const delegated = delegate(cap, { ...cap, id: 'c2' }, { delegateId: 'worker-9', parentTenant: 'acme', childTenant: 'acme' });
+    assert.equal(delegated.principal.id, 'worker-9');
   });
 });

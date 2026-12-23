@@ -73,12 +73,13 @@ export function validateMcpCall(call: McpToolCall): void {
 
 export function mcpToRequest(call: McpToolCall, autoIdempotency = true): AgentRequest {
   validateMcpCall(call);
+  const tenant = call.tenant ?? 'default';
   const derivedKey = autoIdempotency
-    ? `mcp:${call.tool}:${sha256Hex(canonicalize(call.args ?? {}))}:${call.principal}`
+    ? `mcp:${call.tool}:${tenant}:${sha256Hex(canonicalize(call.args ?? {}))}:${call.principal}`
     : undefined;
   return {
     action_id: `mcp-${randomUUID()}`,
-    principal: { type: 'agent', id: call.principal, tenant: call.tenant ?? 'default' },
+    principal: { type: 'agent', id: call.principal, tenant },
     purpose: call.purpose,
     resource: 'mcp-tool',
     operation: call.tool,
@@ -228,9 +229,9 @@ export function createMcpToolGuard(
           }
           if (item.type === 'resource' && item.resource !== null && typeof item.resource === 'object' && !Array.isArray(item.resource)) {
             const resObj = item.resource as Record<string, unknown>;
-            if ('blob' in resObj && resObj.blob !== undefined && hasProjection && nonJsonPolicy === 'deny') {
+            if ('blob' in resObj && resObj.blob !== undefined && (hasProjection || hasMask) && nonJsonPolicy === 'deny') {
               throw Errors.dataPolicy(
-                `MCP response content[].resource.blob is binary data while allowed_fields is enforced (set nonJsonTextPolicy='allow' to override)`,
+                `MCP response content[].resource.blob is binary data while output filtering is enforced (set nonJsonTextPolicy='allow' to override)`,
               );
             }
             if (typeof resObj.text === 'string') {
