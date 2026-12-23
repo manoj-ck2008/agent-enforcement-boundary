@@ -10,7 +10,7 @@ import type { BoundaryStore } from '../../../core/store.js';
 import type { PolicyProvider } from '../../../core/policy-provider.js';
 import { checkSsrf, resolveAndCheckSsrf, httpToRequest, type HttpOutbound } from '../../../adapters/http.js';
 import { mcpToRequest, type McpToolCall } from '../../../adapters/mcp.js';
-import { guardToolMap, type ExecutableTool, type ToolContextInput } from '../../../adapters/ai-sdk.js';
+import { guardToolMap, type ExecutableTool, type GuardedToolMap, type ToolContextInput } from '../../../adapters/ai-sdk.js';
 
 export interface CreateBoundaryOpts {
   policy: PolicyFile;
@@ -44,6 +44,7 @@ export interface GuardQueryRequest {
   operation?: string;
   resource?: string;
   sql: string;
+  args?: Record<string, unknown>;
   classification?: Classification;
   destination?: string;
   idempotency_key?: string;
@@ -131,7 +132,7 @@ export interface Boundary {
   guardTools<TTools extends Record<string, ExecutableTool>>(
     tools: TTools,
     contextOrResolver: ToolContextInput,
-  ): TTools;
+  ): GuardedToolMap<TTools>;
   verifyReceipt(receipt: Receipt): boolean;
   simulate(req: AgentRequest): Evaluation;
   explain(req: AgentRequest): string;
@@ -254,6 +255,7 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
         resource: req.resource ?? 'database',
         operation: req.operation ?? 'db.query',
         sql: req.sql,
+        ...(req.args !== undefined ? { args: req.args } : {}),
         classification: req.classification ?? 'INTERNAL',
         destination: req.destination,
         ...(req.idempotency_key ? { idempotency_key: req.idempotency_key } : {}),
@@ -314,12 +316,13 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
           const nextUrl = new URL(location, currentUrl).toString();
           checkSsrf(nextUrl, req.allowPrivate ?? false);
 
-          const nextHost = new URL(nextUrl).hostname;
+          const nextHost = new URL(nextUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
           const allowlist = ctx.capability.egress?.allowed_destinations;
-          if (allowlist !== undefined && !allowlist.includes(nextHost)) {
-            throw Errors.dataPolicy(`egress denied on redirect: ${nextHost} not in capability destinations [${allowlist.join(', ')}]`);
+          const normalizedAllowlist = allowlist?.map((d) => d.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
+          if (normalizedAllowlist !== undefined && !normalizedAllowlist.includes(nextHost)) {
+            throw Errors.dataPolicy(`egress denied on redirect: ${nextHost} not in capability destinations [${allowlist!.join(', ')}]`);
           }
-          if (allowlist === undefined && !opts.allowUnlistedHttpEgress) {
+          if (normalizedAllowlist === undefined && !opts.allowUnlistedHttpEgress) {
             throw Errors.dataPolicy(`egress denied on redirect: ${nextHost} requires explicit egress.allowed_destinations`);
           }
           if (shouldResolveDns) {
@@ -375,7 +378,7 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
     guardTools<TTools extends Record<string, ExecutableTool>>(
       tools: TTools,
       contextOrResolver: ToolContextInput,
-    ): TTools {
+    ): GuardedToolMap<TTools> {
       return guardToolMap(boundary, tools, contextOrResolver);
     },
 
@@ -384,11 +387,12 @@ export function createBoundary(opts: CreateBoundaryOpts): Boundary {
     },
 
     simulate(req: AgentRequest): Evaluation {
-      return evaluate(opts.policy, req);
+      return opts.policyProvider ? opts.policyProvider.evaluate(opts.policy, req) : evaluate(opts.policy, req);
     },
 
     explain(req: AgentRequest): string {
-      return explain(evaluate(opts.policy, req), policyHash(opts.policy));
+      const ev = opts.policyProvider ? opts.policyProvider.evaluate(opts.policy, req) : evaluate(opts.policy, req);
+      return explain(ev, policyHash(opts.policy));
     },
   };
   return boundary;

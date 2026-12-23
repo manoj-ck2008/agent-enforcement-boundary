@@ -4,7 +4,7 @@ import type { ActionState, AgentRequest, AuditEvent, AuditEventType, Capability,
 import { assertTransition } from './state-machine.js';
 import { evaluate, policyHash, hashOf } from './policy.js';
 import { resolveIdentity } from './identity.js';
-import { narrowSelect, filterRows } from './transform.js';
+import { narrowSelect, filterRows, maskJsonFields } from './transform.js';
 import { isClassification, sinkAllowed } from './classification.js';
 import { FlowSession } from './info-flow.js';
 import { EffectLedger, loadLedgerFromFile, saveLedgerToFile, type EffectRecord } from './effects.js';
@@ -97,7 +97,7 @@ interface PreparedExecution {
  */
 export class BoundaryEngine {
   private ledger: EffectLedger;
-  private consumedApprovals = new Set<string>();
+  private consumedApprovals = new Map<string, number>();
   private readonly approvalPubKey: string;
   private readonly log: Logger;
   private sequence = 0;
@@ -156,10 +156,12 @@ export class BoundaryEngine {
     if (isHttp && allowlist === undefined && !this.opts.allowUnlistedHttpEgress) {
       return `egress denied: outbound HTTP requires explicit egress.allowed_destinations on rule (fail-closed I4)`;
     }
-    if (dest && allowlist !== undefined && !allowlist.includes(dest)) {
-      return `egress denied: ${dest} not in capability destinations [${allowlist.join(', ')}]`;
+    const normalizedDest = dest?.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    const normalizedAllowlist = allowlist?.map((d) => d.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''));
+    if (normalizedDest && normalizedAllowlist !== undefined && !normalizedAllowlist.includes(normalizedDest)) {
+      return `egress denied: ${dest} not in capability destinations [${allowlist!.join(', ')}]`;
     }
-    const listed = !!dest && allowlist !== undefined && allowlist.includes(dest);
+    const listed = !!normalizedDest && normalizedAllowlist !== undefined && normalizedAllowlist.includes(normalizedDest);
     if (!sinkAllowed(dataLabel, sinkMax) && !listed) {
       return `egress denied: ${dataLabel} data to ${dest ?? '(no destination)'} (sink cap ${sinkMax})`;
     }
@@ -238,6 +240,7 @@ export class BoundaryEngine {
       throw Errors.auth(`DENY: ${evalr.reason}`);
     }
     let approvalId: string | undefined;
+    let pendingApproval: { id: string; approver: string; expiresAtMs: number } | undefined;
     if (evalr.decision === 'REQUIRE_APPROVAL' || evalr.decision === 'REQUIRE_STEP_UP') {
       const token = normalized.approval_token;
       if (!token) {
@@ -245,7 +248,13 @@ export class BoundaryEngine {
         audit('denial', { decision: 'DENY', reason: 'no approval token presented' });
         throw Errors.auth(`${evalr.decision}: approval required for ${normalized.operation} (no approval token presented; fail-closed I5)`);
       }
-      if (this.consumedApprovals.has(token.approval_id) || (this.opts.store?.hasConsumedApproval(token.approval_id) ?? false)) {
+      const cachedExp = this.consumedApprovals.get(token.approval_id);
+      if (cachedExp !== undefined && (cachedExp === 0 || Date.now() <= cachedExp)) {
+        go('DENIED');
+        audit('denial', { decision: 'DENY', reason: `approval_id ${token.approval_id} already consumed (replay blocked, I5)` });
+        throw Errors.auth(`DENY: approval_id ${token.approval_id} already consumed (fail-closed I5)`);
+      }
+      if (this.opts.store?.hasConsumedApproval(token.approval_id)) {
         go('DENIED');
         audit('denial', { decision: 'DENY', reason: `approval_id ${token.approval_id} already consumed (replay blocked, I5)` });
         throw Errors.auth(`DENY: approval_id ${token.approval_id} already consumed (fail-closed I5)`);
@@ -256,14 +265,13 @@ export class BoundaryEngine {
         audit('denial', { decision: 'DENY', reason: check.reason });
         throw Errors.auth(`DENY: invalid approval token (${check.reason}; fail-closed I5)`);
       }
-      if (this.consumedApprovals.size >= 10_000) {
-        const oldest = this.consumedApprovals.values().next().value;
-        if (oldest !== undefined) this.consumedApprovals.delete(oldest);
-      }
-      this.consumedApprovals.add(token.approval_id);
-      this.opts.store?.markApprovalConsumed(token.approval_id);
+      const parsedExp = Date.parse(token.expires_at);
+      pendingApproval = {
+        id: token.approval_id,
+        approver: token.approver,
+        expiresAtMs: Number.isNaN(parsedExp) ? 0 : parsedExp,
+      };
       approvalId = token.approval_id;
-      audit('approval', { approval_id: token.approval_id, approver: token.approver });
     }
     if (!evalr.capability) {
       go('DENIED');
@@ -312,6 +320,22 @@ export class BoundaryEngine {
     }
     go('TRANSFORMED');
 
+    // Consume single-use approval nonce only after authorization, egress precheck, and SQL transformation succeed.
+    if (pendingApproval) {
+      const nowMs = Date.now();
+      for (const [id, exp] of this.consumedApprovals) {
+        if (exp > 0 && nowMs > exp) {
+          this.consumedApprovals.delete(id);
+        }
+      }
+      if (!this.consumedApprovals.has(pendingApproval.id) && this.consumedApprovals.size >= 10_000) {
+        throw Errors.auth('DENY: consumed approval nonce cache saturated by unexpired tokens (fail-closed I5)');
+      }
+      this.consumedApprovals.set(pendingApproval.id, pendingApproval.expiresAtMs);
+      this.opts.store?.markApprovalConsumed(pendingApproval.id, pendingApproval.expiresAtMs);
+      audit('approval', { approval_id: pendingApproval.id, approver: pendingApproval.approver });
+    }
+
     // Pre-execution Effect Ledger reservation & replay binding (prevents double side effects)
     const effectType = evalr.capability.effects?.type ?? 'READ';
     const isWrite = effectType !== 'READ' && effectType !== 'OBSERVE';
@@ -323,8 +347,11 @@ export class BoundaryEngine {
       const fingerprint = hashOf({
         principal: id.agent,
         tenant: id.tenant,
+        purpose: normalized.purpose ?? null,
         resource: normalized.resource,
         operation: normalized.operation,
+        destination: normalized.destination ?? null,
+        classification: normalized.classification ?? null,
         sql: effectiveSql ?? normalized.sql ?? null,
         args: normalized.args ?? null,
       });
@@ -437,13 +464,22 @@ export class BoundaryEngine {
     go('OBSERVED');
 
     // FILTERED (response filtering + egress check, U3 deny-by-default)
-    const allowed = capability.constraints?.allowed_fields ?? [];
+    const allowedFields = capability.constraints?.allowed_fields;
     const maskFields = capability.constraints?.mask_fields;
-    const { filtered, removed: removedResponseFields } = filterRows(
-      backendRows,
-      allowed,
-      maskFields ? { mask_fields: maskFields } : undefined,
-    );
+    let filtered: Record<string, unknown>[];
+    let removedResponseFields: string[];
+    if (allowedFields === undefined && maskFields && maskFields.length > 0) {
+      filtered = backendRows.map((row) => maskJsonFields(row, maskFields) as Record<string, unknown>);
+      removedResponseFields = [];
+    } else {
+      const res = filterRows(
+        backendRows,
+        allowedFields ?? [],
+        maskFields ? { mask_fields: maskFields } : undefined,
+      );
+      filtered = res.filtered;
+      removedResponseFields = res.removed;
+    }
     const egressErr = this.checkEgress(
       session.current(),
       capability,

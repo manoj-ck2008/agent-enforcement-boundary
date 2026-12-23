@@ -285,7 +285,7 @@ class _Parser:
             if t.upper in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "GRANT"):
                 raise ValueError(f"refusing: non-SELECT statement {t.upper} denied")
 
-    def _parse_ident(self, context: str) -> str:
+    def _parse_ident_meta(self, context: str) -> tuple[str, bool]:
         t = self.peek()
         if t is None:
             raise ValueError(f"refusing: expected {context} identifier")
@@ -296,13 +296,16 @@ class _Parser:
             self.idx += 1
             if not IDENT_RE.match(t.value):
                 raise ValueError(f"refusing: invalid {context} identifier '{t.value}'")
-            return t.value
+            return (t.value, False)
         if t.kind == "quoted_ident":
             self.idx += 1
             if not IDENT_RE.match(t.value):
                 raise ValueError(f"refusing: invalid {context} identifier '{t.value}'")
-            return t.value
+            return (t.value, True)
         raise ValueError(f"refusing: invalid {context} token '{t.value}'")
+
+    def _parse_ident(self, context: str) -> str:
+        return self._parse_ident_meta(context)[0]
 
     def parse_statement(self) -> dict:
         if not self.tokens:
@@ -317,6 +320,7 @@ class _Parser:
                 raise ValueError("refusing: DISTINCT ON is not supported")
             distinct = True
 
+        self.wildcard_table: str | None = None
         columns = self._parse_projection()
         self.expect_kw("FROM")
         from_ref = self._parse_from()
@@ -361,6 +365,8 @@ class _Parser:
         if from_ref.get("alias"):
             valid_quals.add(from_ref["alias"].lower())
 
+        if self.wildcard_table and self.wildcard_table.lower() not in valid_quals:
+            raise ValueError(f"refusing: unknown table qualifier '{self.wildcard_table}' in SELECT *")
         if columns != "*":
             for c in columns:
                 if c.get("table") and c["table"].lower() not in valid_quals:
@@ -400,27 +406,39 @@ class _Parser:
         while True:
             if self.peek() and self.peek().kind == "lparen" and self.is_kw("SELECT", 1):  # type: ignore[union-attr]
                 raise ValueError("refusing: sub-SELECT denied")
-            first = self._parse_ident("column")
+            first, first_quoted = self._parse_ident_meta("column")
             if self.peek() and self.peek().kind == "lparen":  # type: ignore[union-attr]
                 raise ValueError(f"refusing: SQL function {first}() denied")
             table = None
+            table_quoted = False
             col = first
+            col_quoted = first_quoted
             if self.peek() and self.peek().kind == "dot":  # type: ignore[union-attr]
                 self.consume()
                 if self.peek() and self.peek().kind == "star":  # type: ignore[union-attr]
                     self.consume()
                     if items or (self.peek() and self.peek().kind == "comma"):  # type: ignore[union-attr]
                         raise ValueError("refusing: qualified wildcard cannot be combined")
+                    self.wildcard_table = first
                     return "*"
                 table = first
-                col = self._parse_ident("column")
+                table_quoted = first_quoted
+                col, col_quoted = self._parse_ident_meta("column")
             if col.lower() in SYSTEM_COLUMNS:
                 raise ValueError(f"refusing: system column '{col}' denied")
             alias = None
+            alias_quoted = False
             if self.is_kw("AS"):
                 self.consume()
-                alias = self._parse_ident("column alias")
-            items.append({"table": table, "column": col, "alias": alias})
+                alias, alias_quoted = self._parse_ident_meta("column alias")
+            items.append({
+                "table": table,
+                "table_quoted": table_quoted,
+                "column": col,
+                "quoted": col_quoted,
+                "alias": alias,
+                "alias_quoted": alias_quoted,
+            })
             if self.peek() and self.peek().kind == "comma":  # type: ignore[union-attr]
                 self.consume()
                 continue
@@ -430,15 +448,18 @@ class _Parser:
     def _parse_from(self) -> dict:
         if self.peek() and self.peek().kind == "lparen":  # type: ignore[union-attr]
             raise ValueError("refusing: sub-SELECT or derived table in FROM denied")
-        first = self._parse_ident("table")
+        first, first_quoted = self._parse_ident_meta("table")
         if self.peek() and self.peek().kind == "lparen":  # type: ignore[union-attr]
             raise ValueError(f"refusing: table function {first}() denied")
         schema = None
+        schema_quoted = False
         table = first
+        table_quoted = first_quoted
         if self.peek() and self.peek().kind == "dot":  # type: ignore[union-attr]
             self.consume()
             schema = first
-            table = self._parse_ident("table")
+            schema_quoted = first_quoted
+            table, table_quoted = self._parse_ident_meta("table")
             if self.peek() and self.peek().kind == "dot":  # type: ignore[union-attr]
                 raise ValueError("refusing: 3-part table reference denied")
         if schema and schema.lower() in SYSTEM_SCHEMAS:
@@ -446,14 +467,22 @@ class _Parser:
         if table.lower() in SYSTEM_TABLES:
             raise ValueError(f"refusing: system catalog table '{table}' denied")
         alias = None
+        alias_quoted = False
         if self.is_kw("AS"):
             self.consume()
-            alias = self._parse_ident("table alias")
+            alias, alias_quoted = self._parse_ident_meta("table alias")
         else:
             nxt = self.peek()
             if nxt and nxt.kind == "ident" and nxt.upper not in RESERVED_WORDS:
-                alias = self._parse_ident("table alias")
-        return {"schema": schema, "table": table, "alias": alias}
+                alias, alias_quoted = self._parse_ident_meta("table alias")
+        return {
+            "schema": schema,
+            "schema_quoted": schema_quoted,
+            "table": table,
+            "table_quoted": table_quoted,
+            "alias": alias,
+            "alias_quoted": alias_quoted,
+        }
 
     def _parse_order_by(self) -> list[dict]:
         out: list[dict] = []
@@ -645,9 +674,13 @@ class _Parser:
             first = self.consume().value
             if self.peek() and self.peek().kind == "dot":  # type: ignore[union-attr]
                 self.consume()
-                col = self._parse_ident("column")
-                return {"kind": "column", "table": first, "column": col}
-            return {"kind": "column", "table": None, "column": first}
+                col, col_quoted = self._parse_ident_meta("column")
+                if col.lower() in SYSTEM_COLUMNS:
+                    raise ValueError(f"refusing: system column '{col}' denied")
+                return {"kind": "column", "table": first, "column": col, "quoted": col_quoted}
+            if first.lower() in SYSTEM_COLUMNS:
+                raise ValueError(f"refusing: system column '{first}' denied")
+            return {"kind": "column", "table": None, "column": first, "quoted": True}
         raise ValueError(f"refusing: unsupported operand '{t.value}'")
 
 
@@ -739,11 +772,59 @@ _COMPLEMENT_CMP_PAIRS = {
     (">=", "<"),
     (">", "<="),
     ("<=", ">"),
+    ("<=", ">="),
+    (">=", "<="),
     ("LIKE", "NOT LIKE"),
     ("NOT LIKE", "LIKE"),
     ("ILIKE", "NOT ILIKE"),
     ("NOT ILIKE", "ILIKE"),
 }
+
+
+def _canonicalize_cmp(expr: dict) -> dict:
+    op = expr["op"]
+    if op in _FLIP_CMP_OP and expr["left"]["kind"] == "literal" and expr["right"]["kind"] != "literal":
+        return {"kind": "cmp", "op": _FLIP_CMP_OP[op], "left": expr["right"], "right": expr["left"]}
+    return expr
+
+
+def _as_numeric_range(expr: dict) -> tuple[dict, str, float] | None:
+    c = _canonicalize_cmp(expr)
+    if c["right"]["kind"] != "literal" or c["right"]["value_type"] != "number":
+        return None
+    if c["op"] not in ("<", "<=", ">", ">="):
+        return None
+    return (c["left"], c["op"], float(c["right"]["value"]))
+
+
+def _are_overlapping_range_tautology(a: dict, b: dict) -> bool:
+    ra, rb = _as_numeric_range(a), _as_numeric_range(b)
+    if ra is None or rb is None or not _same_operand(ra[0], rb[0]):
+        return False
+
+    def _pair(upper: tuple[dict, str, float], lower: tuple[dict, str, float]) -> bool:
+        if upper[2] > lower[2]:
+            return True
+        return upper[2] == lower[2] and (upper[1] == "<=" or lower[1] == ">=")
+
+    if ra[1] in ("<", "<=") and rb[1] in (">", ">="):
+        return _pair(ra, rb)
+    if ra[1] in (">", ">=") and rb[1] in ("<", "<="):
+        return _pair(rb, ra)
+    return False
+
+
+def _same_in_items(a: list[dict], b: list[dict]) -> bool:
+    if len(a) != len(b):
+        return False
+
+    def _norm(items: list[dict]) -> list[str]:
+        return sorted(
+            f"p:{it['raw'].lower()}" if it["kind"] == "param" else f"l:{it['value_type']}:{it['value']}"
+            for it in items
+        )
+
+    return _norm(a) == _norm(b)
 
 
 def _same_cmp_operand(a: dict, b: dict) -> bool:
@@ -761,6 +842,16 @@ def _are_complementary(a: dict, b: dict) -> bool:
     if ua["kind"] == "is" and ub["kind"] == "is" and ua["target"] == "NULL" and ub["target"] == "NULL":
         if ua["negated"] != ub["negated"] and _same_operand(ua["left"], ub["left"]):
             return True
+    if ua["kind"] == "in" and ub["kind"] == "in" and ua["negated"] != ub["negated"]:
+        if _same_operand(ua["left"], ub["left"]) and _same_in_items(ua["items"], ub["items"]):
+            return True
+    if ua["kind"] == "between" and ub["kind"] == "between" and ua["negated"] != ub["negated"]:
+        if (
+            _same_operand(ua["left"], ub["left"])
+            and _same_cmp_operand(ua["low"], ub["low"])
+            and _same_cmp_operand(ua["high"], ub["high"])
+        ):
+            return True
     if ua["kind"] == "not" and serialize_expr(_unwrap_paren(ua["expr"])).lower() == serialize_expr(ub).lower():
         return True
     if ub["kind"] == "not" and serialize_expr(_unwrap_paren(ub["expr"])).lower() == serialize_expr(ua).lower():
@@ -773,6 +864,8 @@ def _are_complementary(a: dict, b: dict) -> bool:
         if ob in _FLIP_CMP_OP and _same_cmp_operand(ua["left"], ub["right"]) and _same_cmp_operand(ua["right"], ub["left"]):
             if (oa, _FLIP_CMP_OP[ob]) in _COMPLEMENT_CMP_PAIRS:
                 return True
+        if _are_overlapping_range_tautology(ua, ub):
+            return True
     return False
 
 
@@ -829,8 +922,10 @@ def eval_expr_truth(expr: dict) -> bool | str:
         return "unknown"
     if k == "in":
         if expr["left"]["kind"] == "literal":
-            lv = str(expr["left"]["value"])
-            has = any(it["kind"] == "literal" and str(it["value"]) == lv for it in expr["items"])
+            if expr["left"]["value_type"] == "null":
+                return "unknown"
+            ltype, lval = expr["left"]["value_type"], expr["left"]["value"]
+            has = any(it["kind"] == "literal" and it["value_type"] == ltype and it["value"] == lval for it in expr["items"])
             return (not has) if expr["negated"] else has
         return "unknown"
     if k == "between":
@@ -900,9 +995,16 @@ def collect_expr_columns(expr: dict, out: set[str] | None = None) -> set[str]:
     return out
 
 
+def _fmt_ident(name: str, quoted: bool = False) -> str:
+    if quoted or name.upper() in RESERVED_WORDS:
+        return '"' + name.replace('"', '""') + '"'
+    return name
+
+
 def _ser_op(o: dict) -> str:
     if o["kind"] == "column":
-        return f"{o['table']}.{o['column']}" if o.get("table") else o["column"]
+        col = _fmt_ident(o["column"], bool(o.get("quoted")))
+        return f"{_fmt_ident(o['table'])}.{col}" if o.get("table") else col
     if o["kind"] == "param":
         return o["raw"]
     vt, v = o["value_type"], o["value"]
@@ -950,15 +1052,17 @@ def serialize_select_ast(ast: dict) -> str:
     else:
         parts = []
         for c in ast["columns"]:
-            base = f"{c['table']}.{c['column']}" if c.get("table") else c["column"]
-            parts.append(f"{base} AS {c['alias']}" if c.get("alias") else base)
+            col = _fmt_ident(c["column"], bool(c.get("quoted")))
+            base = f"{_fmt_ident(c['table'], bool(c.get('table_quoted')))}.{col}" if c.get("table") else col
+            parts.append(f"{base} AS {_fmt_ident(c['alias'], bool(c.get('alias_quoted')))}" if c.get("alias") else base)
         proj = ", ".join(parts)
     f = ast["from"]
-    f_base = f"{f['schema']}.{f['table']}" if f.get("schema") else f["table"]
-    f_part = f"{f_base} AS {f['alias']}" if f.get("alias") else f_base
+    tbl = _fmt_ident(f["table"], bool(f.get("table_quoted")))
+    f_base = f"{_fmt_ident(f['schema'], bool(f.get('schema_quoted')))}.{tbl}" if f.get("schema") else tbl
+    f_part = f"{f_base} AS {_fmt_ident(f['alias'], bool(f.get('alias_quoted')))}" if f.get("alias") else f_base
     w_part = f" WHERE {serialize_expr(ast['where'])}" if ast.get("where") else ""
     o_part = (
-        " ORDER BY " + ", ".join(f"{o['table'] + '.' if o.get('table') else ''}{o['column']} {o['direction']}" for o in ast["order_by"])
+        " ORDER BY " + ", ".join(f"{_fmt_ident(o['table']) + '.' if o.get('table') else ''}{_fmt_ident(o['column'])} {o['direction']}" for o in ast["order_by"])
         if ast["order_by"]
         else ""
     )

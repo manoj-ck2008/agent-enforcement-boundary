@@ -40,7 +40,9 @@ export {
   explain,
   tracePolicy,
   diffPolicies,
+  diffPoliciesWithImpact,
   policyHash,
+  type PolicyImpactItem,
 } from '../../../core/policy.js';
 export { narrowSelect, filterRows, parseSelect, parseSelectAst, serializeSelectAst, type SelectAst, type NarrowOpts, type FilterRowsOpts } from '../../../core/transform.js';
 export { isAttenuated, isTemporallyValid, validateCapability, capabilityHash } from '../../../core/capability.js';
@@ -103,11 +105,13 @@ export {
 export {
   guardToolMap,
   type ExecutableTool,
+  type GuardedTool,
+  type GuardedToolMap,
   type ToolMapGuardContext,
   type ToolContextInput,
 } from '../../../adapters/ai-sdk.js';
 export { delegate, delegatedPrincipal } from '../../../adapters/a2a.js';
-export { makeAuditEvent, redactObject } from '../../../core/audit.js';
+export { makeAuditEvent, redactObject, toOtelAttributes } from '../../../core/audit.js';
 export {
   EffectLedger,
   saveLedgerToFile,

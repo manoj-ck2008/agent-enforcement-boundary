@@ -442,11 +442,20 @@ class TestPythonBoundarySdk(unittest.TestCase):
             "SELECT id FROM customers WHERE status = 'active' AND (id = 1 OR id != 1)",
             "SELECT id FROM customers WHERE id = 1 OR NOT (id = 1)",
             "SELECT id FROM customers WHERE status ILIKE '%%'",
+            "SELECT id FROM customers WHERE id <= 5 OR id >= 5",
+            "SELECT id FROM customers WHERE id > 1 OR id < 2",
+            "SELECT id FROM customers WHERE id IN (1, 2) OR id NOT IN (1, 2)",
+            "SELECT id FROM customers WHERE id BETWEEN 1 AND 5 OR id NOT BETWEEN 1 AND 5",
+            "SELECT other.* FROM customers AS c",
+            'SELECT id FROM customers WHERE "xmin" = 1',
         ]
         for sql in tautologies:
             with self.subTest(sql=sql):
                 with self.assertRaises(ValueError):
                     b.narrow_select(sql, ["id", "name"], 10, tenant_value="acme")
+
+        quoted = b.narrow_select('SELECT "user" FROM "order" WHERE "user" = $1', ["user"], 10)
+        self.assertEqual(quoted["effective_sql"], 'SELECT "user" FROM "order" WHERE "user" = $1 LIMIT 10')
 
         allowed_queries = [
             "SELECT id FROM customers WHERE id = 1 OR id = 2",
@@ -458,6 +467,118 @@ class TestPythonBoundarySdk(unittest.TestCase):
             with self.subTest(sql=sql):
                 res = b.narrow_select(sql, ["id", "name"], 10, tenant_value="acme")
                 self.assertIn("tenant = 'acme'", res["effective_sql"])
+
+    def test_parity_closure_policy_filter_ssrf_attenuation_and_write_query(self) -> None:
+        # 1. filter_rows preserves None and bounds nested array depth
+        self.assertEqual(
+            b.filter_rows([{"id": 1, "note": None}], ["id", "note"]),
+            [{"id": 1, "note": None}],
+        )
+        deep: list = [{"a": 1}]
+        for _ in range(100):
+            deep = [deep]
+        self.assertIsInstance(b.filter_rows([{"nested": deep}], ["nested", "a"]), list)
+
+        # 2. evaluate honors resource, when.tenant, when.args, globs, sci-notation, missing classification
+        pol = {
+            "policy_version": "py-par-1",
+            "rules": [
+                {
+                    "id": "allow",
+                    "permit": True,
+                    "principal": "bot*",
+                    "resource": "db",
+                    "operation": "billing.*",
+                    "when": {"tenant": "acme", "classification_lte": "INTERNAL", "args": {"amount": {"lte": 100}}},
+                },
+                {
+                    "id": "forbid-big",
+                    "permit": False,
+                    "principal": "*",
+                    "operation": "billing.*",
+                    "when": {"args": {"amount": {"gt": 50}}},
+                },
+            ],
+        }
+        self.assertEqual(
+            b.evaluate(pol, {"principal": {"id": "bot-1", "tenant": "acme"}, "resource": "db", "operation": "billing.refund", "classification": "INTERNAL", "args": {"amount": 25}})["decision"],
+            "ALLOW",
+        )
+        self.assertEqual(
+            b.evaluate(pol, {"principal": {"id": "bot-1", "tenant": "evil"}, "resource": "db", "operation": "billing.refund", "classification": "INTERNAL", "args": {"amount": 25}})["decision"],
+            "DENY",
+        )
+        self.assertEqual(
+            b.evaluate(pol, {"principal": {"id": "bot-1", "tenant": "acme"}, "resource": "other", "operation": "billing.refund", "classification": "INTERNAL", "args": {"amount": 25}})["decision"],
+            "DENY",
+        )
+        self.assertEqual(
+            b.evaluate(pol, {"principal": {"id": "bot-1", "tenant": "acme"}, "resource": "db", "operation": "billing.refund", "classification": "INTERNAL", "args": {"amount": "1e4"}})["decision"],
+            "DENY",
+        )
+        self.assertEqual(
+            b.evaluate(pol, {"principal": {"id": "bot-1", "tenant": "acme"}, "resource": "db", "operation": "billing.refund", "args": {"amount": 25}})["decision"],
+            "DENY",
+        )
+
+        # 3. is_attenuated closes empty list bypass, bogus classification, egress drop, wildcard narrowing
+        self.assertFalse(b.is_attenuated({"constraints": {"allowed_fields": ["id"]}}, {"constraints": {"allowed_fields": []}}))
+        self.assertFalse(b.is_attenuated({"constraints": {"allowed_tables": ["t"]}}, {"constraints": {"allowed_tables": []}}))
+        self.assertFalse(
+            b.is_attenuated(
+                {"data_policy": {"maximum_classification": "BOGUS"}},
+                {"data_policy": {"maximum_classification": "BOGUS"}},
+            )
+        )
+        self.assertFalse(b.is_attenuated({}, {"egress": {"allowed_destinations": ["api.example.com"]}}))
+        self.assertTrue(
+            b.is_attenuated(
+                {"constraints": {"allowed_fields": ["profile.name"]}},
+                {"constraints": {"allowed_fields": ["profile.*"]}},
+            )
+        )
+
+        # 4. check_ssrf blocks metadata in IPv4-compat and SIIT even with allow_private=True
+        for url in ("http://[::169.254.169.254]/", "http://[::ffff:0:169.254.169.254]/"):
+            with self.assertRaises(ValueError):
+                b.check_ssrf(url, allow_private=True)
+        with self.assertRaises(ValueError):
+            b.check_ssrf("http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/", allow_private=False)
+
+        # 5. canonical rejects NaN/Infinity
+        with self.assertRaises(ValueError):
+            b.canonical({"x": float("nan")})
+
+        # 6. guard_tool filters mixed arrays, guard_query commits/replays writes, verify_receipt_chain
+        bd = b.Boundary({
+            "policy_version": "py-w",
+            "rules": [
+                {"id": "mix", "permit": True, "principal": "a", "operation": "lookup", "transform": {"allowed_fields": ["id"]}},
+                {"id": "wq", "permit": True, "principal": "a", "operation": "db.query", "effects": "WRITE", "transform": {"allowed_fields": ["id"]}},
+                {"id": "http", "permit": True, "principal": "a", "operation": "http.get", "egress": {"allowed_destinations": ["api.crm.example.com"]}},
+            ],
+        })
+        mix = bd.guard_tool({"tool": "lookup", "principal": "a"}, lambda _: [{"id": 1, "ssn": "999"}, "note"])
+        self.assertEqual(mix["data"], [{"id": 1}, "note"])
+
+        calls = 0
+
+        def run_q(_sql: str) -> list[dict]:
+            nonlocal calls
+            calls += 1
+            return [{"id": 1, "ssn": "secret"}]
+
+        q1 = bd.guard_query({"principal": "a", "idempotency_key": "wq-1", "sql": "SELECT id FROM t"}, run_q)
+        q2 = bd.guard_query({"principal": "a", "idempotency_key": "wq-1", "sql": "SELECT id FROM t"}, run_q)
+        self.assertEqual(calls, 1)
+        self.assertTrue(q2["replayed"])
+        self.assertTrue(bd.verify_receipt_chain([mix["receipt"], q1["receipt"], q2["receipt"]])["valid"])
+
+        with self.assertRaises(ValueError):
+            bd.guard_fetch(
+                {"method": "GET", "url": "https://api.crm.example.com/", "principal": "a", "headers": {"Authorization": "Bearer secret"}},
+                lambda _u, _i: {"status_code": 200},
+            )
 
 
 if __name__ == "__main__":

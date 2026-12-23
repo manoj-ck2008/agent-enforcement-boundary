@@ -94,6 +94,7 @@ export function guardPgPool(
           operation: ctx.operation ?? 'db.query',
           resource: ctx.resource ?? 'database',
           sql,
+          args: values && values.length > 0 ? { values } : undefined,
           classification: ctx.classification,
           destination: ctx.destination,
           idempotency_key: ctx.idempotency_key,

@@ -171,4 +171,28 @@ describe('Slice A: SQL AST tautology, case-sensitivity & allowed_tables closure'
     });
     assert.equal(ok.effective_sql, 'SELECT id FROM customers WHERE id = 1 OR id = 2 LIMIT 10');
   });
+
+  it('rejects <=/>=, overlapping range, IN/NOT IN, BETWEEN/NOT BETWEEN tautologies, and unknown wildcard qualifiers while preserving quoted identifiers', () => {
+    for (const sql of [
+      'SELECT id FROM customers WHERE id <= 5 OR id >= 5',
+      'SELECT id FROM customers WHERE id > 1 OR id < 2',
+      'SELECT id FROM customers WHERE id >= 10 OR id <= 10',
+      'SELECT id FROM customers WHERE id IN (1, 2) OR id NOT IN (1, 2)',
+      'SELECT id FROM customers WHERE id IN (2, 1) OR id NOT IN (1, 2)',
+      'SELECT id FROM customers WHERE id BETWEEN 1 AND 5 OR id NOT BETWEEN 1 AND 5',
+      'SELECT other.* FROM customers AS c',
+    ]) {
+      assert.throws(
+        () => narrowSelect(sql, { allowed_fields: ['id'], max_rows: 10 }),
+        (e: unknown) => e instanceof BoundaryError && e.code === 'TransformationError',
+        `Expected rejection for: ${sql}`,
+      );
+    }
+
+    const quoted = narrowSelect('SELECT "user" FROM "order" WHERE "user" = $1', {
+      allowed_fields: ['user'],
+      max_rows: 10,
+    });
+    assert.equal(quoted.effective_sql, 'SELECT "user" FROM "order" WHERE "user" = $1 LIMIT 10');
+  });
 });

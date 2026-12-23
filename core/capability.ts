@@ -2,11 +2,34 @@ import { createHash } from 'node:crypto';
 import type { Capability } from './types.js';
 import { Errors } from './errors.js';
 
+function canonicalizeInner(v: unknown, seen: Set<object>): string {
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw Errors.policy(`non-finite number cannot be canonicalized: ${String(v)}`);
+    return Object.is(v, -0) ? '0' : JSON.stringify(v);
+  }
+  if (typeof v === 'bigint') {
+    throw Errors.policy('bigint values are not supported in canonical JSON');
+  }
+  if (typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  if (seen.has(v)) throw Errors.policy('circular reference cannot be canonicalized');
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) return `[${v.map((item) => canonicalizeInner(item, seen)).join(',')}]`;
+    const o = v as Record<string, unknown>;
+    const entries: string[] = [];
+    for (const k of Object.keys(o).sort()) {
+      if (o[k] === undefined) continue;
+      entries.push(`${JSON.stringify(k)}:${canonicalizeInner(o[k], seen)}`);
+    }
+    return `{${entries.join(',')}}`;
+  } finally {
+    seen.delete(v);
+  }
+}
+
 export function canonicalize(v: unknown): string {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
-  if (Array.isArray(v)) return `[${v.map(canonicalize).join(',')}]`;
-  const o = v as Record<string, unknown>;
-  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonicalize(o[k])}`).join(',')}}`;
+  return canonicalizeInner(v, new Set());
 }
 
 export function sha256Hex(s: string): string {
@@ -41,16 +64,29 @@ function isCaseInsensitiveSuperset(child?: string[], parent?: string[]): boolean
   return parent.every((s) => cSet.has(s.toLowerCase()));
 }
 
+function isFieldCoveredByParent(childField: string, parentFields: string[]): boolean {
+  const cf = childField.replace(/\[\]/g, '').toLowerCase();
+  for (const rawParent of parentFields) {
+    const pf = rawParent.replace(/\[\]/g, '').toLowerCase();
+    if (pf === cf) return true;
+    if (pf.endsWith('.*')) {
+      const prefix = pf.slice(0, -2);
+      if (cf === prefix || cf.startsWith(`${prefix}.`)) return true;
+    }
+  }
+  return false;
+}
+
 /** I3: child ⊆ parent on fields, max_rows, classification, destinations, purpose,
  * temporal window, resource, operation, scope, rate. Anything uncompared is a bypass. */
 export function isAttenuated(child: Capability, parent: Capability): boolean {
-  const cf = new Set(child.constraints?.allowed_fields ?? []);
-  const pf = new Set(parent.constraints?.allowed_fields ?? []);
-  if (child.constraints?.allowed_fields && parent.constraints?.allowed_fields) {
-    for (const f of cf) if (!pf.has(f)) return false;
-  } else if (child.constraints?.allowed_fields && !parent.constraints?.allowed_fields) {
-    // parent unbounded, child bounded => attenuated
-  } else if (!child.constraints?.allowed_fields && parent.constraints?.allowed_fields) {
+  const cFields = child.constraints?.allowed_fields;
+  const pFields = parent.constraints?.allowed_fields;
+  if (cFields !== undefined && pFields !== undefined) {
+    for (const f of cFields) {
+      if (!isFieldCoveredByParent(f, pFields)) return false;
+    }
+  } else if (cFields === undefined && pFields !== undefined) {
     return false; // child widens to unbounded
   }
   if (!isCaseInsensitiveSubset(child.constraints?.allowed_tables, parent.constraints?.allowed_tables)) {
@@ -66,12 +102,24 @@ export function isAttenuated(child: Capability, parent: Capability): boolean {
     return false;
   }
   const order = ['PUBLIC', 'INTERNAL', 'CONFIDENTIAL', 'RESTRICTED', 'SECRET'];
-  const r = (c?: string) => order.indexOf(c ?? 'SECRET');
-  if (r(child.data_policy?.maximum_classification) > r(parent.data_policy?.maximum_classification)) return false;
+  const cClass = child.data_policy?.maximum_classification ?? 'SECRET';
+  const pClass = parent.data_policy?.maximum_classification ?? 'SECRET';
+  const cr = order.indexOf(cClass);
+  const pr = order.indexOf(pClass);
+  if (cr < 0 || pr < 0 || cr > pr) return false;
   if ((child.constraints?.max_rows ?? Infinity) > (parent.constraints?.max_rows ?? Infinity)) return false;
-  const cd = child.egress?.allowed_destinations, pd = parent.egress?.allowed_destinations;
-  if (cd && pd) for (const d of cd) if (!pd.includes(d)) return false;
-  if (cd && !pd) return false; // parent denies egress, child permits → widening
+  const cd = child.egress?.allowed_destinations;
+  const pd = parent.egress?.allowed_destinations;
+  if (cd !== undefined && pd !== undefined) {
+    const pDestSet = new Set(pd.map((d) => d.toLowerCase().replace(/\.+$/, '')));
+    for (const d of cd) {
+      if (!pDestSet.has(d.toLowerCase().replace(/\.+$/, ''))) return false;
+    }
+  } else if (cd !== undefined && pd === undefined) {
+    return false; // parent denies egress, child permits -> widening
+  } else if (cd === undefined && pd !== undefined) {
+    return false; // child drops parent egress allowlist
+  }
   // purpose narrowing: child purpose must equal parent purpose when parent sets one
   if (parent.purpose?.id && child.purpose?.id !== parent.purpose.id) return false;
   // temporal narrowing: child window must sit inside parent window
