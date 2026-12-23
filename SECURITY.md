@@ -29,7 +29,7 @@ This library provides **in-process data-plane assurance**. It intentionally does
 
 ## 3. Red-Team Challenge & Reporting a Vulnerability
 
-Think you can bypass `simple-select-v2` SQL AST narrowing, the SSRF CIDR/DNS gate, dot-path response filtering, or pre-execution effect locking? Every confirmed bypass becomes a permanent regression vector in `conformance/run.ts` (currently 79/79 L0-L7 vectors, alongside 153 TypeScript tests across 40 suites, 11 Python unit tests in `sdk/python/tests/test_boundary_sdk.py`, and 0 runtime dependencies) with contributor attribution.
+Think you can bypass `simple-select-v2` SQL AST narrowing, the SSRF CIDR/DNS gate, dot-path response filtering, or pre-execution effect locking? Every confirmed bypass becomes a permanent regression vector in `conformance/run.ts` (currently 79/79 L0-L7 vectors, alongside 157 TypeScript tests across 40 suites, 11 Python unit tests in `sdk/python/tests/test_boundary_sdk.py`, and 0 runtime dependencies) with contributor attribution.
 
 Please **do not** open public GitHub issues for exploitable vulnerabilities before reporting:
 

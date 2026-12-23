@@ -1,21 +1,20 @@
 #!/usr/bin/env node
 // boundary CLI: stable exit codes, human + machine output (--json).
 import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BoundaryEngine } from '../core/engine.js';
 import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies, diffPoliciesWithImpact } from '../core/policy.js';
 import { verifyReceipt, verifyReceiptChain, generateEd25519 } from '../core/receipts.js';
 import { createApprovalToken } from '../core/approval.js';
 import { validateBoundaryConfig } from '../core/config.js';
-import { pgExplain } from '../adapters/postgres.js';
 import { renderInspectHtml } from './visualize.js';
 import type { PolicyFile, AgentRequest, Receipt } from '../core/types.js';
 
 const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function readJson(p: string): unknown {
-  return JSON.parse(readFileSync(p, 'utf8'));
+  return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
 }
 
 function out(json: boolean, obj: unknown, text: string): void {
@@ -84,7 +83,13 @@ function loadKeys(keyFile?: string): { publicKey: string; privateKey: string } {
 function engineFor(policyPath: string): BoundaryEngine {
   const keys = loadKeys();
   const policy = readJson(policyPath) as PolicyFile;
-  return new BoundaryEngine({ policy, privateKeyPem: keys.privateKey, publicKeyPem: keys.publicKey, logLevel: 'warn' });
+  return new BoundaryEngine({
+    policy,
+    privateKeyPem: keys.privateKey,
+    publicKeyPem: keys.publicKey,
+    logLevel: 'warn',
+    validatePolicyOnInit: true,
+  });
 }
 
 function need(positional: string[], n: number, usage: string): number | null {
@@ -343,7 +348,8 @@ async function main(): Promise<number> {
     case 'inspect': {
       const r = positional[0] ? readJson(positional[0]) : { hint: 'pass a receipt or request JSON to inspect' };
       if (flags.has('--html')) {
-        console.log(renderInspectHtml(r, positional[0] ? `Boundary Inspect: ${positional[0]}` : 'Agent Enforcement Boundary Report'));
+        const label = positional[0] ? basename(positional[0]) : '';
+        console.log(renderInspectHtml(r, label ? `Boundary Inspect: ${label}` : 'Agent Enforcement Boundary Report'));
         return 0;
       }
       out(json, r, JSON.stringify(r, null, 2));
@@ -452,7 +458,6 @@ async function main(): Promise<number> {
       console.log(
         'SDK adapters:\n- import { createBoundary, createMcpToolGuard, guardPgPool, guardToolMap } from "agent-enforcement-boundary"',
       );
-      void pgExplain;
       return 0;
     }
     default: {

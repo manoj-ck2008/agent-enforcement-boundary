@@ -159,12 +159,13 @@ describe('property-based fuzz invariants and CLI smoke checks (Slice 9)', () => 
         execFileSync(process.execPath, [cliBin, 'approve', polPath, reqPath, '--approver', 'lead@acme.com', '--key', join(dir, 'missing.json')], { stdio: 'pipe' }),
       );
 
-      // inspect --html escapes untrusted HTML/script strings
+      // inspect --html escapes untrusted HTML/script strings and tolerates UTF-8 BOM JSON files
       const xssFile = join(dir, 'xss.json');
-      writeFileSync(xssFile, JSON.stringify({ state: 'DENIED', decision: 'DENY', reason: '<script>alert(1)</script>' }), 'utf8');
+      writeFileSync(xssFile, `\uFEFF${JSON.stringify({ state: 'DENIED', decision: 'DENY', reason: '<script>alert(1)</script>' })}`, 'utf8');
       const htmlOut = execFileSync(process.execPath, [cliBin, 'inspect', xssFile, '--html'], { encoding: 'utf8' });
       assert.ok(htmlOut.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
       assert.equal(htmlOut.includes('<script>alert(1)</script>'), false);
+      assert.ok(htmlOut.includes('Content-Security-Policy'));
 
       // policy diff --impact surfaces security blast radius
       const polB = join(dir, 'policy-b.json');
