@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AgentRequest, ArgPredicate, Capability, Decision, EffectType, Evaluation, PolicyFile, PolicyRule } from './types.js';
 import { canonicalize, sha256Hex } from './capability.js';
-import { lte } from './classification.js';
+import { isClassification, lte } from './classification.js';
 
 export function policyHash(p: PolicyFile): string {
   return sha256Hex(canonicalize(p));
@@ -50,9 +50,12 @@ function getArgPath(args: Record<string, unknown> | undefined, path: string): un
 
 function toComparableNumber(val: unknown, coerceNumericStrings: boolean): number | null {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
-  if (coerceNumericStrings && typeof val === 'string' && /^-?\d+(\.\d+)?$/.test(val.trim())) {
-    const n = Number(val.trim());
-    return Number.isFinite(n) ? n : null;
+  if (coerceNumericStrings && typeof val === 'string') {
+    const trimmed = val.trim();
+    if (/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : null;
+    }
   }
   return null;
 }
@@ -78,7 +81,8 @@ function ruleMatches(rule: PolicyRule, req: AgentRequest): boolean {
   if (rule.operation && !matchGlob(rule.operation, req.operation)) return false;
   if (rule.when?.purpose && rule.when.purpose !== req.purpose) return false;
   if (rule.when?.tenant && rule.when.tenant !== (req.principal.tenant ?? 'default')) return false;
-  if (rule.when?.classification_lte && req.classification) {
+  if (rule.when?.classification_lte) {
+    if (!req.classification || !isClassification(req.classification)) return false;
     if (!lte(req.classification, rule.when.classification_lte)) return false;
   }
   if (rule.when?.args) {
@@ -179,14 +183,21 @@ export function validatePolicy(p: PolicyFile): string[] {
   const errs: string[] = [];
   if (!p || typeof p !== 'object' || Array.isArray(p)) return ['policy MUST be an object'];
   if (!p.policy_version) errs.push('policy_version is required');
+  if (p.default_deny !== undefined && typeof p.default_deny !== 'boolean') {
+    errs.push('default_deny MUST be boolean');
+  }
+  if (p.on_error !== undefined && p.on_error !== 'deny' && p.on_error !== 'allow') {
+    errs.push('on_error MUST be deny|allow');
+  }
   if (!Array.isArray(p.rules) || p.rules.length === 0) errs.push('at least one rule is required');
   const ids = new Set<string>();
   const EFFECTS = ['READ', 'OBSERVE', 'TRANSFORM', 'WRITE', 'SEND', 'DELETE', 'EXECUTE', 'DEPLOY', 'PAY', 'MUTATE'];
+  const ALLOWED_PRED_KEYS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in']);
   for (const r of p.rules ?? []) {
     if (!r || typeof r !== 'object') { errs.push('rule MUST be an object'); continue; }
     if (!r.id || typeof r.id !== 'string') errs.push('rule.id is required (non-empty string)');
-    if (ids.has(r.id)) errs.push(`duplicate rule id ${r.id}`);
-    ids.add(r.id);
+    if (typeof r.id === 'string' && ids.has(r.id)) errs.push(`duplicate rule id ${r.id}`);
+    if (typeof r.id === 'string') ids.add(r.id);
     if (typeof r.permit !== 'boolean') errs.push(`rule ${r.id}: permit MUST be boolean`);
     for (const f of ['principal', 'resource', 'operation'] as const) {
       if (r[f] !== undefined && (typeof r[f] !== 'string' || (r[f] as string).length === 0)) {
@@ -197,11 +208,37 @@ export function validatePolicy(p: PolicyFile): string[] {
       if (r.when === null || typeof r.when !== 'object' || Array.isArray(r.when)) {
         errs.push(`rule ${r.id}: when MUST be an object`);
       } else {
+        if (r.when.purpose !== undefined && (typeof r.when.purpose !== 'string' || r.when.purpose.length === 0)) {
+          errs.push(`rule ${r.id}: when.purpose MUST be a non-empty string`);
+        }
         if (r.when.tenant !== undefined && (typeof r.when.tenant !== 'string' || r.when.tenant.length === 0)) {
           errs.push(`rule ${r.id}: when.tenant MUST be a non-empty string`);
         }
-        if (r.when.args !== undefined && (r.when.args === null || typeof r.when.args !== 'object' || Array.isArray(r.when.args))) {
-          errs.push(`rule ${r.id}: when.args MUST be an object`);
+        if (r.when.classification_lte !== undefined && !isClassification(r.when.classification_lte)) {
+          errs.push(`rule ${r.id}: when.classification_lte is invalid classification`);
+        }
+        if (r.when.args !== undefined) {
+          if (r.when.args === null || typeof r.when.args !== 'object' || Array.isArray(r.when.args)) {
+            errs.push(`rule ${r.id}: when.args MUST be an object`);
+          } else {
+            for (const [ak, av] of Object.entries(r.when.args)) {
+              if (av !== null && typeof av === 'object' && !Array.isArray(av)) {
+                for (const [pk, pv] of Object.entries(av as Record<string, unknown>)) {
+                  if (!ALLOWED_PRED_KEYS.has(pk)) {
+                    errs.push(`rule ${r.id}: when.args.${ak} has unknown operator '${pk}'`);
+                  }
+                  if ((pk === 'gt' || pk === 'gte' || pk === 'lt' || pk === 'lte') && (typeof pv !== 'number' || !Number.isFinite(pv))) {
+                    errs.push(`rule ${r.id}: when.args.${ak}.${pk} MUST be a finite number`);
+                  }
+                  if (pk === 'in' && !Array.isArray(pv)) {
+                    errs.push(`rule ${r.id}: when.args.${ak}.in MUST be an array`);
+                  }
+                }
+              } else if (typeof av === 'number' && !Number.isFinite(av)) {
+                errs.push(`rule ${r.id}: when.args.${ak} MUST be a finite number`);
+              }
+            }
+          }
         }
       }
     }
@@ -280,6 +317,15 @@ export function lintPolicy(p: PolicyFile): string[] {
     if (r.transform && !r.permit) {
       findings.push(`INFO: rule ${r.id} declares transform on forbid (shadowed transform; check ordering)`);
     }
+    if (r.permit && r.transform?.tenant_mode === 'none') {
+      findings.push(`WARN: rule ${r.id} disables SQL tenant scoping (tenant_mode=none); verify cross-tenant isolation`);
+    }
+    if (r.permit && r.transform?.tenant_scope !== undefined) {
+      findings.push(`INFO: rule ${r.id} sets unused transform.tenant_scope field`);
+    }
+    if (r.permit && r.operation?.startsWith('http.') && !r.egress?.allowed_destinations?.length) {
+      findings.push(`WARN: rule ${r.id} permits ${r.operation} without egress.allowed_destinations (will fail closed at runtime)`);
+    }
   }
   if (!hasPermit) findings.push('INFO: no permit rules; policy denies everything (ok for lockdown)');
   if (!hasForbid) findings.push('INFO: no forbid rules; consider explicit deny canaries (e.g. customer.export) for regression');
@@ -337,6 +383,97 @@ export function diffPolicies(a: PolicyFile, b: PolicyFile): { added: string[]; r
     return canonicalize(am.get(k)) !== canonicalize(bm.get(k));
   });
   return { added, removed, changed };
+}
+
+export interface PolicyImpactItem {
+  rule_id: string;
+  change: 'added' | 'removed' | 'changed';
+  severity: 'HIGH' | 'WARN' | 'INFO';
+  summary: string;
+}
+
+/** Semantic blast-radius diff highlighting privilege widenings and weakened safeguards. */
+export function diffPoliciesWithImpact(a: PolicyFile, b: PolicyFile): {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  impact: PolicyImpactItem[];
+} {
+  const base = diffPolicies(a, b);
+  const am = new Map(a.rules.map((r) => [r.id, r]));
+  const bm = new Map(b.rules.map((r) => [r.id, r]));
+  const impact: PolicyImpactItem[] = [];
+  const classOrder = ['PUBLIC', 'INTERNAL', 'CONFIDENTIAL', 'RESTRICTED', 'SECRET'];
+
+  for (const id of base.added) {
+    const r = bm.get(id)!;
+    impact.push({
+      rule_id: id,
+      change: 'added',
+      severity: r.permit ? 'WARN' : 'INFO',
+      summary: r.permit ? `new permit rule for ${r.operation ?? '*'}` : `new forbid rule for ${r.operation ?? '*'}`,
+    });
+  }
+  for (const id of base.removed) {
+    const r = am.get(id)!;
+    impact.push({
+      rule_id: id,
+      change: 'removed',
+      severity: r.permit ? 'INFO' : 'HIGH',
+      summary: r.permit ? `removed permit rule for ${r.operation ?? '*'}` : `removed forbid rule for ${r.operation ?? '*'}`,
+    });
+  }
+  for (const id of base.changed) {
+    const prev = am.get(id)!;
+    const next = bm.get(id)!;
+    if (!prev.permit && next.permit) {
+      impact.push({ rule_id: id, change: 'changed', severity: 'HIGH', summary: 'flipped forbid to permit' });
+    }
+    if (prev.require_approval && !next.require_approval) {
+      impact.push({ rule_id: id, change: 'changed', severity: 'HIGH', summary: 'removed require_approval gate' });
+    }
+    const pFields = new Set(prev.transform?.allowed_fields ?? []);
+    const nFields = next.transform?.allowed_fields;
+    if (prev.transform?.allowed_fields && !nFields) {
+      impact.push({ rule_id: id, change: 'changed', severity: 'HIGH', summary: 'dropped allowed_fields projection (now unbounded)' });
+    } else if (nFields && prev.transform?.allowed_fields) {
+      const addedFields = nFields.filter((f) => !pFields.has(f));
+      if (addedFields.length) {
+        impact.push({ rule_id: id, change: 'changed', severity: 'WARN', summary: `widened allowed_fields: +[${addedFields.join(', ')}]` });
+      }
+    }
+    if ((next.transform?.max_rows ?? Infinity) > (prev.transform?.max_rows ?? Infinity)) {
+      impact.push({
+        rule_id: id,
+        change: 'changed',
+        severity: 'WARN',
+        summary: `increased max_rows: ${prev.transform?.max_rows ?? 'unbounded'} -> ${next.transform?.max_rows ?? 'unbounded'}`,
+      });
+    }
+    if (prev.egress?.allowed_destinations && !next.egress?.allowed_destinations) {
+      impact.push({ rule_id: id, change: 'changed', severity: 'HIGH', summary: 'dropped egress.allowed_destinations' });
+    } else if (prev.egress?.allowed_destinations && next.egress?.allowed_destinations) {
+      const pE = new Set(prev.egress.allowed_destinations);
+      const addedE = next.egress.allowed_destinations.filter((d) => !pE.has(d));
+      if (addedE.length) {
+        impact.push({ rule_id: id, change: 'changed', severity: 'WARN', summary: `added egress destinations: +[${addedE.join(', ')}]` });
+      }
+    }
+    const pRank = classOrder.indexOf(prev.when?.classification_lte ?? 'INTERNAL');
+    const nRank = classOrder.indexOf(next.when?.classification_lte ?? 'INTERNAL');
+    if (nRank > pRank) {
+      impact.push({
+        rule_id: id,
+        change: 'changed',
+        severity: 'HIGH',
+        summary: `relaxed classification_lte: ${prev.when?.classification_lte ?? 'INTERNAL'} -> ${next.when?.classification_lte ?? 'INTERNAL'}`,
+      });
+    }
+    if (prev.transform?.tenant_mode !== 'none' && next.transform?.tenant_mode === 'none') {
+      impact.push({ rule_id: id, change: 'changed', severity: 'HIGH', summary: 'disabled tenant scoping (tenant_mode=none)' });
+    }
+  }
+  return { ...base, impact };
 }
 
 export function hashOf(v: unknown): string {

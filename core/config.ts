@@ -9,7 +9,7 @@ export interface BoundaryConfig {
   kid?: string;
   runtime_identity?: string;
   effect_snapshot_path?: string;
-  log_level?: 'debug' | 'info' | 'warn' | 'error';
+  log_level?: 'debug' | 'info' | 'warn' | 'error' | 'silent';
 }
 
 export interface ConfigError {
@@ -20,7 +20,7 @@ export interface ConfigError {
 }
 
 const CLASSIFICATIONS: Classification[] = ['PUBLIC', 'INTERNAL', 'CONFIDENTIAL', 'RESTRICTED', 'SECRET'];
-const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
+const LOG_LEVELS = ['debug', 'info', 'warn', 'error', 'silent'];
 
 function err(field: string, problem: string, expected: string, correction: string): ConfigError {
   return { field, problem, expected, correction };

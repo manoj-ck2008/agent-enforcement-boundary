@@ -24,6 +24,14 @@ export type ToolContextInput =
   | ToolMapGuardContext
   | ((toolName: string, args: Record<string, unknown>) => ToolMapGuardContext);
 
+export type GuardedTool<TTool> = TTool extends { execute: (...args: infer TParams) => infer TOut }
+  ? Omit<TTool, 'execute'> & { execute: (...args: TParams) => Promise<Awaited<TOut>> }
+  : TTool;
+
+export type GuardedToolMap<TTools extends Record<string, ExecutableTool>> = {
+  [K in keyof TTools]: GuardedTool<TTools[K]>;
+};
+
 /**
  * Wrap a map of AI SDK / agent tools (`{ searchCustomer: { description, inputSchema, execute }, ... }`)
  * in one call, preserving all schema metadata while enforcing policy, recursive response
@@ -33,7 +41,7 @@ export function guardToolMap<TTools extends Record<string, ExecutableTool>>(
   boundary: Boundary,
   tools: TTools,
   contextOrResolver: ToolContextInput,
-): TTools {
+): GuardedToolMap<TTools> {
   const wrapped: Record<string, ExecutableTool> = {};
 
   for (const [toolName, toolDef] of Object.entries(tools)) {
@@ -73,5 +81,5 @@ export function guardToolMap<TTools extends Record<string, ExecutableTool>>(
     };
   }
 
-  return wrapped as TTools;
+  return wrapped as GuardedToolMap<TTools>;
 }

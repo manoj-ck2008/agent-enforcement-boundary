@@ -283,13 +283,30 @@ function isPathAllowed(
   return false;
 }
 
+function isSafeLeaf(v: unknown): boolean {
+  return v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v instanceof Date;
+}
+
 function filterValue(v: unknown, cfg: CompiledAllowlist, removed: Set<string>, path: string, depth: number): unknown {
-  if (Array.isArray(v)) {
-    return v.map((e) => filterValue(e, cfg, removed, path, depth));
-  }
-  if (!isPlainObject(v)) return v;
   if (depth >= MAX_FILTER_DEPTH) {
-    removed.add(path || '(root)');
+    if (Array.isArray(v) || (v !== null && typeof v === 'object' && !isSafeLeaf(v))) {
+      removed.add(path || '(root)');
+      return undefined;
+    }
+    return v;
+  }
+  if (Array.isArray(v)) {
+    const outArr: unknown[] = [];
+    for (const e of v) {
+      const fv = filterValue(e, cfg, removed, path, depth + 1);
+      if (fv !== undefined) outArr.push(fv);
+    }
+    return outArr;
+  }
+  if (isSafeLeaf(v)) return v;
+  if (!isPlainObject(v)) {
+    // Strip opaque non-plain objects (Map, Set, class instances) instead of passing them unfiltered.
+    removed.add(path || '(non-plain-object)');
     return undefined;
   }
 

@@ -1,7 +1,8 @@
 // Pluggable durability store for effects, consumed approval nonces, and receipt hash-chain state.
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { Errors } from './errors.js';
-import type { EffectRecord } from './effects.js';
+import type { EffectRecord, EffectStage } from './effects.js';
 
 export interface ReceiptChainHead {
   sequence: number;
@@ -14,7 +15,7 @@ export interface BoundaryStore {
   putEffect(rec: EffectRecord): void;
   listEffects(): EffectRecord[];
   hasConsumedApproval(approvalId: string): boolean;
-  markApprovalConsumed(approvalId: string): void;
+  markApprovalConsumed(approvalId: string, expiresAtMs?: number): void;
   getChainHead(): ReceiptChainHead;
   setChainHead(head: ReceiptChainHead): void;
 }
@@ -29,9 +30,11 @@ export interface AsyncBoundaryStore {
   setChainHead(head: ReceiptChainHead): Promise<void>;
 }
 
+const VALID_STAGES = new Set<EffectStage>(['AUTHORIZED', 'RESERVED', 'EXECUTED', 'VERIFIED', 'COMMITTED', 'FAILED']);
+
 export class MemoryBoundaryStore implements BoundaryStore {
   private effects = new Map<string, EffectRecord>();
-  private approvals = new Set<string>();
+  private approvals = new Map<string, number>();
   private chainHead: ReceiptChainHead = { sequence: 0, lastReceiptHash: null };
 
   constructor(private readonly maxEntries = 10_000) {}
@@ -42,11 +45,16 @@ export class MemoryBoundaryStore implements BoundaryStore {
 
   putEffect(rec: EffectRecord): void {
     if (!this.effects.has(rec.idempotency_key) && this.effects.size >= this.maxEntries) {
+      let evicted = false;
       for (const [k, v] of this.effects) {
         if (v.stage === 'COMMITTED' || v.stage === 'FAILED') {
           this.effects.delete(k);
+          evicted = true;
           break;
         }
+      }
+      if (!evicted) {
+        throw Errors.effect('boundary store capacity exhausted by uncommitted in-flight records');
       }
     }
     this.effects.delete(rec.idempotency_key);
@@ -57,16 +65,38 @@ export class MemoryBoundaryStore implements BoundaryStore {
     return [...this.effects.values()].map((r) => ({ ...r }));
   }
 
-  hasConsumedApproval(approvalId: string): boolean {
-    return this.approvals.has(approvalId);
+  private pruneExpiredApprovals(now = Date.now()): void {
+    for (const [id, exp] of this.approvals) {
+      if (exp > 0 && now > exp) {
+        this.approvals.delete(id);
+      }
+    }
   }
 
-  markApprovalConsumed(approvalId: string): void {
-    if (this.approvals.size >= this.maxEntries) {
-      const oldest = this.approvals.values().next().value;
-      if (oldest !== undefined) this.approvals.delete(oldest);
+  hasConsumedApproval(approvalId: string): boolean {
+    const exp = this.approvals.get(approvalId);
+    if (exp === undefined) return false;
+    if (exp > 0 && Date.now() > exp) {
+      this.approvals.delete(approvalId);
+      return false;
     }
-    this.approvals.add(approvalId);
+    return true;
+  }
+
+  markApprovalConsumed(approvalId: string, expiresAtMs = 0): void {
+    this.pruneExpiredApprovals();
+    if (!this.approvals.has(approvalId) && this.approvals.size >= this.maxEntries) {
+      throw Errors.effect('consumed approval store capacity exhausted by unexpired nonces');
+    }
+    this.approvals.set(approvalId, expiresAtMs);
+  }
+
+  listApprovalExpiries(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [id, exp] of this.approvals) {
+      out[id] = exp;
+    }
+    return out;
   }
 
   getChainHead(): ReceiptChainHead {
@@ -82,23 +112,37 @@ interface StoreFileSnapshot {
   store_version: 1;
   effects: EffectRecord[];
   consumed_approvals: string[];
+  approval_expiries?: Record<string, number>;
   chain_head: ReceiptChainHead;
 }
 
 const MAX_STORE_BYTES = 8 * 1024 * 1024;
 
+function validateEffectRecord(raw: unknown): EffectRecord {
+  if (raw === null || typeof raw !== 'object') {
+    throw Errors.config('boundary store effect record MUST be an object');
+  }
+  const rec = raw as Record<string, unknown>;
+  for (const k of ['authorization_id', 'effect_id', 'idempotency_key', 'stage'] as const) {
+    if (typeof rec[k] !== 'string' || (rec[k] as string).length === 0) {
+      throw Errors.config(`boundary store effect field ${k} is required`);
+    }
+  }
+  if (!VALID_STAGES.has(rec.stage as EffectStage)) {
+    throw Errors.config(`boundary store effect stage invalid: ${String(rec.stage)}`);
+  }
+  return rec as unknown as EffectRecord;
+}
+
 /**
- * Atomic JSON file store (`tmp` + `rename`) persisting effects, consumed approval nonces,
+ * Atomic JSON file store (unique `tmp` + `rename`) persisting effects, consumed approval nonces,
  * and receipt chain head across process restarts. Fails closed on corrupt snapshots.
  */
 export class JsonFileBoundaryStore implements BoundaryStore {
   private readonly mem: MemoryBoundaryStore;
-  private readonly maxApprovals: number;
-  private approvalsCache = new Set<string>();
 
   constructor(private readonly filePath: string, maxEntries = 10_000) {
     this.mem = new MemoryBoundaryStore(maxEntries);
-    this.maxApprovals = maxEntries;
     if (existsSync(filePath)) {
       this.loadFromDisk();
     }
@@ -131,12 +175,13 @@ export class JsonFileBoundaryStore implements BoundaryStore {
     }
     const snap = parsed as StoreFileSnapshot;
     for (const eff of snap.effects) {
-      this.mem.putEffect(eff);
+      this.mem.putEffect(validateEffectRecord(eff));
     }
+    const expiries = snap.approval_expiries ?? {};
     for (const id of snap.consumed_approvals) {
       if (typeof id === 'string') {
-        this.mem.markApprovalConsumed(id);
-        this.approvalsCache.add(id);
+        const exp = typeof expiries[id] === 'number' ? expiries[id] : 0;
+        this.mem.markApprovalConsumed(id, exp);
       }
     }
     if (snap.chain_head && typeof snap.chain_head.sequence === 'number') {
@@ -148,19 +193,30 @@ export class JsonFileBoundaryStore implements BoundaryStore {
   }
 
   private flush(): void {
+    const approvalExpiries = this.mem.listApprovalExpiries();
     const snap: StoreFileSnapshot = {
       store_version: 1,
       effects: this.mem.listEffects(),
-      consumed_approvals: [...this.approvalsCache],
+      consumed_approvals: Object.keys(approvalExpiries),
+      approval_expiries: approvalExpiries,
       chain_head: this.mem.getChainHead(),
     };
     const payload = JSON.stringify(snap);
     if (Buffer.byteLength(payload, 'utf8') > MAX_STORE_BYTES) {
       throw Errors.effect('boundary store snapshot exceeds 8MB limit');
     }
-    const tmp = `${this.filePath}.tmp`;
-    writeFileSync(tmp, payload, 'utf8');
-    renameSync(tmp, this.filePath);
+    const tmp = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, payload, 'utf8');
+      renameSync(tmp, this.filePath);
+    } catch (e) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // ignore cleanup errors
+      }
+      throw e;
+    }
   }
 
   getEffect(idempotencyKey: string): EffectRecord | null {
@@ -180,13 +236,8 @@ export class JsonFileBoundaryStore implements BoundaryStore {
     return this.mem.hasConsumedApproval(approvalId);
   }
 
-  markApprovalConsumed(approvalId: string): void {
-    this.mem.markApprovalConsumed(approvalId);
-    if (this.approvalsCache.size >= this.maxApprovals) {
-      const oldest = this.approvalsCache.values().next().value;
-      if (oldest !== undefined) this.approvalsCache.delete(oldest);
-    }
-    this.approvalsCache.add(approvalId);
+  markApprovalConsumed(approvalId: string, expiresAtMs = 0): void {
+    this.mem.markApprovalConsumed(approvalId, expiresAtMs);
     this.flush();
   }
 

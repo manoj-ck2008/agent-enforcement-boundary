@@ -41,14 +41,20 @@ export async function resolveAndCheckSsrf(
 
 function checkBody(body: unknown): void {
   if (body === undefined || body === null) return;
-  const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  let serialized: string;
+  try {
+    serialized = typeof body === 'string' ? body : JSON.stringify(body);
+  } catch (e) {
+    throw Errors.policy(`HTTP body cannot be serialized: ${(e as Error).message}`);
+  }
+  const bytes = Buffer.byteLength(serialized, 'utf8');
   if (bytes > MAX_BODY_BYTES) throw Errors.policy(`HTTP body exceeds 64KB bound (${bytes} bytes)`);
 }
 
 function sanitizeHeaders(headers: Record<string, string> = {}): Record<string, string> {
   // Credentials are DENIED, never redacted-and-forwarded into enforcement args.
   for (const k of Object.keys(headers)) {
-    if (/^(authorization|cookie|set-cookie|x-api-key|api-key)$/i.test(k)) {
+    if (/^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)$/i.test(k)) {
       throw Errors.policy(`HTTP header denied (credential must use broker, never the boundary): ${k}`);
     }
     if (/^x-mcp-/i.test(k)) throw Errors.policy(`HTTP header denied (tool-injected): ${k}`);
@@ -64,6 +70,7 @@ export function httpToRequest(h: HttpOutbound): AgentRequest {
   }
   checkBody(h.body);
   const headers = sanitizeHeaders(h.headers);
+  const normalizedHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   return {
     action_id: `http-${randomUUID()}`,
     principal: { type: 'agent', id: h.principal, tenant: h.tenant ?? 'default' },
@@ -71,7 +78,7 @@ export function httpToRequest(h: HttpOutbound): AgentRequest {
     resource: 'http-endpoint',
     operation: `http.${method.toLowerCase()}`,
     args: { url: h.url, headers, body: h.body ?? null },
-    destination: u.hostname,
+    destination: normalizedHost,
     classification: 'INTERNAL',
     ...(h.idempotency_key ? { idempotency_key: h.idempotency_key } : {}),
     ...(h.approval_token ? { approval_token: h.approval_token } : {}),

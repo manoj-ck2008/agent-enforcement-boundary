@@ -4,18 +4,25 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BoundaryEngine,
   BoundaryError,
   JsonFileBoundaryStore,
   createApprovalToken,
   createBoundary,
   createMcpToolGuard,
+  diffPoliciesWithImpact,
   evaluate,
   generateEd25519,
   isAttenuated,
+  toOtelAttributes,
+  validatePolicy,
   verifyReceiptChain,
   type Capability,
   type PolicyFile,
 } from '../index.js';
+import { canonicalize } from '../core/capability.js';
+import { filterRows } from '../core/transform.js';
+import { validateBoundaryConfig } from '../core/config.js';
 import { matchGlob } from '../core/policy.js';
 
 describe('Slice C: Policy predicates (resource/tenant/args/globs), MCP text guard, idempotency UX & BoundaryStore', () => {
@@ -622,5 +629,171 @@ describe('Glob ReDoS elimination (matchGlob)', () => {
     const evalMs = performance.now() - t1;
     assert.equal(evalRes.decision, 'DENY');
     assert.ok(evalMs < 5, `evaluate ReDoS stress took ${evalMs.toFixed(2)}ms (expected < 5ms)`);
+  });
+});
+
+describe('Core hardening regression suite (engine mask-only, sci-notation, depth, canonical, egress attenuation)', () => {
+  it('applies mask-only policy in BoundaryEngine.execute without wiping unmasked fields (DEF-010)', () => {
+    const kp = generateEd25519();
+    const eng = new BoundaryEngine({
+      policy: {
+        policy_version: 'mask-eng-v1',
+        rules: [{ id: 'r', permit: true, principal: 'bot', operation: 'lookup', transform: { mask_fields: ['ssn'] } }],
+      },
+      privateKeyPem: kp.privateKey,
+      logLevel: 'silent',
+    });
+    const res = eng.execute(
+      { action_id: 'm1', principal: { type: 'agent', id: 'bot' }, resource: 'r', operation: 'lookup' },
+      [{ id: 1, name: 'Ada', ssn: '999-00-1111' }],
+    );
+    assert.deepEqual(res.filtered_rows, [{ id: 1, name: 'Ada', ssn: '[REDACTED]' }]);
+  });
+
+  it('blocks scientific-notation numeric string bypasses and missing classification in evaluate()', () => {
+    const pol: PolicyFile = {
+      policy_version: 'sci-v1',
+      rules: [
+        { id: 'allow', permit: true, principal: 'bot', operation: 'refund', when: { classification_lte: 'INTERNAL' } },
+        { id: 'forbid-big', permit: false, principal: 'bot', operation: 'refund', when: { args: { amount: { gt: 1000 } } } },
+      ],
+    };
+    const sci = evaluate(pol, {
+      action_id: 's1',
+      principal: { type: 'agent', id: 'bot' },
+      resource: 'r',
+      operation: 'refund',
+      classification: 'INTERNAL',
+      args: { amount: '1e4' },
+    });
+    assert.equal(sci.decision, 'DENY');
+
+    const missingClass = evaluate(pol, {
+      action_id: 's2',
+      principal: { type: 'agent', id: 'bot' },
+      resource: 'r',
+      operation: 'refund',
+      args: { amount: 10 },
+    });
+    assert.equal(missingClass.decision, 'DENY');
+
+    assert.ok(validatePolicy({ policy_version: 'v', on_error: 'maybe' as never, rules: [{ id: 'r', permit: true }] }).length > 0);
+    assert.ok(
+      validatePolicy({
+        policy_version: 'v',
+        rules: [{ id: 'r', permit: true, when: { args: { amount: { bogus: 1 } as never } } }],
+      }).length > 0,
+    );
+  });
+
+  it('handles deeply nested arrays safely, strips opaque Maps in wildcards, and canonicalizes strictly', () => {
+    let deepArr: unknown = [{ a: 1 }];
+    for (let i = 0; i < 1200; i++) deepArr = [deepArr];
+    const safe = filterRows([{ nested: deepArr }], ['nested', 'a']);
+    assert.ok(Array.isArray(safe.filtered));
+
+    const withMap = filterRows([{ id: 1, meta: new Map([['ssn', '999']]) }], ['id', 'meta.*']);
+    assert.equal('meta' in withMap.filtered[0], false);
+
+    assert.equal(canonicalize({ a: undefined, b: 1 }), '{"b":1}');
+    assert.throws(() => canonicalize({ x: Number.NaN }), BoundaryError);
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    assert.throws(() => canonicalize(cyc), BoundaryError);
+  });
+
+  it('closes egress drop, case-insensitive allowed_fields, wildcard narrowing, and bogus classification in isAttenuated', () => {
+    const parent: Capability = {
+      capability_version: '1',
+      id: 'p',
+      principal: { type: 'agent', id: 'a' },
+      resource: { type: 'c' },
+      operation: { type: 'q' },
+      constraints: { allowed_fields: ['ID', 'profile.*'] },
+      data_policy: { maximum_classification: 'INTERNAL' },
+      egress: { allowed_destinations: ['api.example.com'] },
+      effects: { type: 'READ' },
+    };
+    assert.equal(isAttenuated({ ...parent, id: 'drop-egress', egress: undefined }, parent), false);
+    assert.equal(
+      isAttenuated({ ...parent, id: 'case-narrow', constraints: { allowed_fields: ['id', 'profile.name'] } }, parent),
+      true,
+    );
+    assert.equal(
+      isAttenuated(
+        { ...parent, id: 'bogus-class', data_policy: { maximum_classification: 'BOGUS' as never } },
+        { ...parent, data_policy: { maximum_classification: 'BOGUS' as never } },
+      ),
+      false,
+    );
+  });
+
+  it('accepts silent log_level, exports toOtelAttributes, computes impact diff, and binds ApprovalToken purpose/destination', () => {
+    assert.deepEqual(validateBoundaryConfig({ policy_path: 'p.json', log_level: 'silent' }), []);
+    const attrs = toOtelAttributes({
+      event: 'receipt',
+      timestamp: new Date().toISOString(),
+      request_id: 'req-1',
+      component: 'engine',
+      principal: 'bot',
+    });
+    assert.equal(attrs['boundary.event'], 'receipt');
+
+    const diff = diffPoliciesWithImpact(
+      { policy_version: '1', rules: [{ id: 'r', permit: true, operation: 'billing.refund', require_approval: true, transform: { max_rows: 5, allowed_fields: ['id'] } }] },
+      { policy_version: '2', rules: [{ id: 'r', permit: true, operation: 'billing.refund', require_approval: false, transform: { max_rows: 50, allowed_fields: ['id', 'ssn'] } }] },
+    );
+    assert.ok(diff.impact.some((i) => i.severity === 'HIGH' && i.summary.includes('require_approval')));
+    assert.ok(diff.impact.some((i) => i.severity === 'WARN' && i.summary.includes('max_rows')));
+
+    const kp = generateEd25519();
+    const pol: PolicyFile = {
+      policy_version: 'ap-ctx',
+      rules: [{ id: 'r', permit: true, principal: 'bot', operation: 'http.get', require_approval: true, egress: { allowed_destinations: ['a.example.com', 'b.example.com'] } }],
+    };
+    const tok = createApprovalToken(
+      { action_id: 'a1', principal: { type: 'agent', id: 'bot', tenant: 'acme' }, purpose: 'support', destination: 'a.example.com', resource: 'http-endpoint', operation: 'http.get' },
+      pol,
+      { approver: 'lead@acme.com', privateKeyPem: kp.privateKey },
+    );
+    const b = createBoundary({ policy: pol, privateKeyPem: kp.privateKey, publicKeyPem: kp.publicKey, approvalPublicKeyPem: kp.publicKey });
+    assert.throws(
+      () =>
+        b.engine.execute({
+          action_id: 'a2',
+          principal: { type: 'agent', id: 'bot', tenant: 'acme' },
+          purpose: 'support',
+          destination: 'b.example.com',
+          resource: 'http-endpoint',
+          operation: 'http.get',
+          approval_token: tok,
+        }),
+      /destination mismatch/i,
+    );
+  });
+
+  it('does not burn single-use ApprovalToken when SQL transformation fails pre-execution', () => {
+    const kp = generateEd25519();
+    const store = new JsonFileBoundaryStore(join(mkdtempSync(join(tmpdir(), 'aeb-ap-')), 's.json'));
+    const pol: PolicyFile = {
+      policy_version: 'ap-noburn',
+      rules: [{ id: 'r', permit: true, principal: 'bot', operation: 'db.query', require_approval: true, transform: { max_rows: 5, allowed_fields: ['id'] } }],
+    };
+    const b = createBoundary({ policy: pol, privateKeyPem: kp.privateKey, publicKeyPem: kp.publicKey, approvalPublicKeyPem: kp.publicKey, store });
+    const badSqlReq = {
+      action_id: 's-bad',
+      principal: { type: 'agent' as const, id: 'bot', tenant: 'acme' },
+      resource: 'database',
+      operation: 'db.query',
+      sql: 'SELECT id FROM customers; DROP TABLE customers',
+    };
+    const tok = createApprovalToken(badSqlReq, pol, { approver: 'lead@acme.com', privateKeyPem: kp.privateKey });
+    assert.throws(() => b.engine.execute({ ...badSqlReq, approval_token: tok }), /non-SELECT statement DROP denied|multiple SQL statements/i);
+    assert.equal(store.hasConsumedApproval(tok.approval_id), false);
+    const okReq = { ...badSqlReq, sql: 'SELECT id FROM customers' };
+    assert.equal(
+      b.engine.execute({ ...okReq, approval_token: createApprovalToken(okReq, pol, { approver: 'lead@acme.com', privateKeyPem: kp.privateKey }) }).state,
+      'RECEIPTED',
+    );
   });
 });

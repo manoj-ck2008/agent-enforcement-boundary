@@ -13,6 +13,9 @@ export interface ApprovalToken {
   tenant: string;
   resource: string;
   operation: string;
+  purpose?: string;
+  destination?: string;
+  classification?: string;
   input_hash: string;
   policy_hash: string;
   issued_at: string;
@@ -53,6 +56,9 @@ export function createApprovalToken(
     tenant: req.principal.tenant ?? 'default',
     resource: req.resource,
     operation: req.operation,
+    ...(req.purpose !== undefined ? { purpose: req.purpose } : {}),
+    ...(req.destination !== undefined ? { destination: req.destination } : {}),
+    ...(req.classification !== undefined ? { classification: req.classification } : {}),
     input_hash: computeRequestInputHash(req),
     policy_hash: pHash,
     issued_at: new Date(nowMs).toISOString(),
@@ -110,6 +116,15 @@ export function verifyApprovalToken(
   }
   if (token.operation !== req.operation) {
     return { ok: false, reason: `approval operation mismatch (${token.operation} !== ${req.operation})` };
+  }
+  if (token.purpose !== undefined && token.purpose !== req.purpose) {
+    return { ok: false, reason: `approval purpose mismatch (${token.purpose} !== ${String(req.purpose)})` };
+  }
+  if (token.destination !== undefined && token.destination !== req.destination) {
+    return { ok: false, reason: `approval destination mismatch (${token.destination} !== ${String(req.destination)})` };
+  }
+  if (token.classification !== undefined && token.classification !== req.classification) {
+    return { ok: false, reason: `approval classification mismatch (${token.classification} !== ${String(req.classification)})` };
   }
   if (expectedPolicyHash && token.policy_hash !== expectedPolicyHash) {
     return { ok: false, reason: 'approval policy_hash mismatch (policy changed after approval)' };
