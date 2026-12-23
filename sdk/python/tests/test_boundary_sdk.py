@@ -442,11 +442,20 @@ class TestPythonBoundarySdk(unittest.TestCase):
             "SELECT id FROM customers WHERE status = 'active' AND (id = 1 OR id != 1)",
             "SELECT id FROM customers WHERE id = 1 OR NOT (id = 1)",
             "SELECT id FROM customers WHERE status ILIKE '%%'",
+            "SELECT id FROM customers WHERE id <= 5 OR id >= 5",
+            "SELECT id FROM customers WHERE id > 1 OR id < 2",
+            "SELECT id FROM customers WHERE id IN (1, 2) OR id NOT IN (1, 2)",
+            "SELECT id FROM customers WHERE id BETWEEN 1 AND 5 OR id NOT BETWEEN 1 AND 5",
+            "SELECT other.* FROM customers AS c",
+            'SELECT id FROM customers WHERE "xmin" = 1',
         ]
         for sql in tautologies:
             with self.subTest(sql=sql):
                 with self.assertRaises(ValueError):
                     b.narrow_select(sql, ["id", "name"], 10, tenant_value="acme")
+
+        quoted = b.narrow_select('SELECT "user" FROM "order" WHERE "user" = $1', ["user"], 10)
+        self.assertEqual(quoted["effective_sql"], 'SELECT "user" FROM "order" WHERE "user" = $1 LIMIT 10')
 
         allowed_queries = [
             "SELECT id FROM customers WHERE id = 1 OR id = 2",

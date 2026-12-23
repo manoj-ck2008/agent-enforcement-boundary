@@ -234,6 +234,7 @@ export interface ColumnRefAst {
   kind: 'column';
   table?: string;
   column: string;
+  quoted?: boolean;
 }
 
 export interface LiteralValueAst {
@@ -264,18 +265,23 @@ export interface SelectColumnItemAst {
   table?: string;
   column: string;
   alias?: string;
+  quoted?: boolean;
+  tableQuoted?: boolean;
+  aliasQuoted?: boolean;
 }
 
 export interface OrderByItemAst {
   table?: string;
   column: string;
   direction: 'ASC' | 'DESC';
+  quoted?: boolean;
+  tableQuoted?: boolean;
 }
 
 export interface SelectAst {
   distinct: boolean;
   columns: '*' | SelectColumnItemAst[];
-  from: { schema?: string; table: string; alias?: string };
+  from: { schema?: string; table: string; alias?: string; schemaQuoted?: boolean; tableQuoted?: boolean; aliasQuoted?: boolean };
   where?: ExprAst;
   orderBy: OrderByItemAst[];
   limit?: number;
@@ -390,6 +396,10 @@ class SelectParser {
   }
 
   private parseIdentifier(context: string): string {
+    return this.parseIdentifierWithMeta(context).name;
+  }
+
+  private parseIdentifierWithMeta(context: string): { name: string; quoted: boolean } {
     const t = this.peek();
     if (!t) throw Errors.transform(`refusing: expected ${context} identifier, got EOF`);
     this.checkForbiddenToken(t);
@@ -399,12 +409,12 @@ class SelectParser {
       }
       this.idx++;
       validateIdentName(t.value, context);
-      return t.value;
+      return { name: t.value, quoted: false };
     }
     if (t.kind === 'quoted_ident') {
       this.idx++;
       validateIdentName(t.value, context);
-      return t.value;
+      return { name: t.value, quoted: true };
     }
     throw Errors.transform(`refusing: invalid ${context} token '${t.value}'`);
   }
@@ -425,7 +435,8 @@ class SelectParser {
       distinct = true;
     }
 
-    const columns = this.parseProjection();
+    const parsedProjection = this.parseProjection();
+    const columns = parsedProjection.columns;
     this.expectKeyword('FROM');
     const from = this.parseFrom();
 
@@ -475,6 +486,9 @@ class SelectParser {
 
     const validQualifiers = new Set<string>([from.table.toLowerCase()]);
     if (from.alias) validQualifiers.add(from.alias.toLowerCase());
+    if (parsedProjection.wildcardTable && !validQualifiers.has(parsedProjection.wildcardTable.toLowerCase())) {
+      throw Errors.transform(`refusing: unknown table qualifier '${parsedProjection.wildcardTable}' in SELECT *`);
+    }
     if (columns !== '*') {
       for (const c of columns) {
         if (c.table && !validQualifiers.has(c.table.toLowerCase())) {
@@ -507,13 +521,13 @@ class SelectParser {
     return n;
   }
 
-  private parseProjection(): '*' | SelectColumnItemAst[] {
+  private parseProjection(): { columns: '*' | SelectColumnItemAst[]; wildcardTable?: string } {
     if (this.peek()?.kind === 'star') {
       this.consume();
       if (this.peek()?.kind === 'comma') {
         throw Errors.transform('refusing: mixing * with extra SELECT expressions denied');
       }
-      return '*';
+      return { columns: '*' };
     }
 
     const items: SelectColumnItemAst[] = [];
@@ -521,13 +535,16 @@ class SelectParser {
       if (this.peek()?.kind === 'lparen' && this.isKeyword('SELECT', 1)) {
         throw Errors.transform('refusing: forbidden construct sub-SELECT (fail-closed, I2)');
       }
-      const first = this.parseIdentifier('column');
+      const firstMeta = this.parseIdentifierWithMeta('column');
+      const first = firstMeta.name;
       if (this.peek()?.kind === 'lparen') {
         throw Errors.transform(`refusing: SQL function call ${first}() denied in SELECT (fail-closed, I2)`);
       }
 
       let table: string | undefined;
+      let tableQuoted: boolean | undefined;
       let column = first;
+      let quoted = firstMeta.quoted;
       if (this.peek()?.kind === 'dot') {
         this.consume();
         if (this.peek()?.kind === 'star') {
@@ -535,20 +552,33 @@ class SelectParser {
           if (items.length > 0 || this.peek()?.kind === 'comma') {
             throw Errors.transform('refusing: qualified wildcard cannot be combined with extra expressions');
           }
-          return '*';
+          return { columns: '*', wildcardTable: first };
         }
         table = first;
-        column = this.parseIdentifier('column');
+        tableQuoted = firstMeta.quoted;
+        const colMeta = this.parseIdentifierWithMeta('column');
+        column = colMeta.name;
+        quoted = colMeta.quoted;
       }
       assertNotSystemColumn(column);
 
       let alias: string | undefined;
+      let aliasQuoted: boolean | undefined;
       if (this.isKeyword('AS')) {
         this.consume();
-        alias = this.parseIdentifier('column alias');
+        const aliasMeta = this.parseIdentifierWithMeta('column alias');
+        alias = aliasMeta.name;
+        aliasQuoted = aliasMeta.quoted;
       }
 
-      items.push({ table, column, ...(alias ? { alias } : {}) });
+      items.push({
+        table,
+        column,
+        ...(quoted ? { quoted: true } : {}),
+        ...(tableQuoted ? { tableQuoted: true } : {}),
+        ...(alias ? { alias } : {}),
+        ...(aliasQuoted ? { aliasQuoted: true } : {}),
+      });
 
       if (this.peek()?.kind === 'comma') {
         this.consume();
@@ -557,10 +587,10 @@ class SelectParser {
       break;
     }
 
-    return items;
+    return { columns: items };
   }
 
-  private parseFrom(): { schema?: string; table: string; alias?: string } {
+  private parseFrom(): { schema?: string; table: string; alias?: string; schemaQuoted?: boolean; tableQuoted?: boolean; aliasQuoted?: boolean } {
     if (this.peek()?.kind === 'lparen') {
       if (this.isKeyword('SELECT', 1)) {
         throw Errors.transform('refusing: forbidden construct sub-SELECT (fail-closed, I2)');
@@ -568,17 +598,23 @@ class SelectParser {
       throw Errors.transform('refusing: derived table expression in FROM denied');
     }
 
-    const first = this.parseIdentifier('table');
+    const firstMeta = this.parseIdentifierWithMeta('table');
+    const first = firstMeta.name;
     if (this.peek()?.kind === 'lparen') {
       throw Errors.transform(`refusing: table function ${first}() denied in FROM`);
     }
 
     let schema: string | undefined;
+    let schemaQuoted: boolean | undefined;
     let table = first;
+    let tableQuoted = firstMeta.quoted;
     if (this.peek()?.kind === 'dot') {
       this.consume();
       schema = first;
-      table = this.parseIdentifier('table');
+      schemaQuoted = firstMeta.quoted;
+      const tblMeta = this.parseIdentifierWithMeta('table');
+      table = tblMeta.name;
+      tableQuoted = tblMeta.quoted;
       if (this.peek()?.kind === 'dot') {
         throw Errors.transform('refusing: cross-database 3-part table reference denied');
       }
@@ -592,32 +628,50 @@ class SelectParser {
     }
 
     let alias: string | undefined;
+    let aliasQuoted: boolean | undefined;
     if (this.isKeyword('AS')) {
       this.consume();
-      alias = this.parseIdentifier('table alias');
+      const aliasMeta = this.parseIdentifierWithMeta('table alias');
+      alias = aliasMeta.name;
+      aliasQuoted = aliasMeta.quoted;
     } else {
       const next = this.peek();
       if (next && next.kind === 'ident' && !RESERVED_WORDS.has(next.upper)) {
-        alias = this.parseIdentifier('table alias');
+        const aliasMeta = this.parseIdentifierWithMeta('table alias');
+        alias = aliasMeta.name;
+        aliasQuoted = aliasMeta.quoted;
       }
     }
 
-    return { ...(schema ? { schema } : {}), table, ...(alias ? { alias } : {}) };
+    return {
+      ...(schema ? { schema } : {}),
+      ...(schemaQuoted ? { schemaQuoted: true } : {}),
+      table,
+      ...(tableQuoted ? { tableQuoted: true } : {}),
+      ...(alias ? { alias } : {}),
+      ...(aliasQuoted ? { aliasQuoted: true } : {}),
+    };
   }
 
   private parseOrderByList(): OrderByItemAst[] {
     const list: OrderByItemAst[] = [];
     while (true) {
-      const first = this.parseIdentifier('ORDER BY column');
+      const firstMeta = this.parseIdentifierWithMeta('ORDER BY column');
+      const first = firstMeta.name;
       if (this.peek()?.kind === 'lparen') {
         throw Errors.transform(`refusing: SQL function call ${first}() denied in ORDER BY`);
       }
       let table: string | undefined;
+      let tableQuoted: boolean | undefined;
       let column = first;
+      let quoted = firstMeta.quoted;
       if (this.peek()?.kind === 'dot') {
         this.consume();
         table = first;
-        column = this.parseIdentifier('ORDER BY column');
+        tableQuoted = firstMeta.quoted;
+        const colMeta = this.parseIdentifierWithMeta('ORDER BY column');
+        column = colMeta.name;
+        quoted = colMeta.quoted;
       }
       assertNotSystemColumn(column);
 
@@ -630,7 +684,13 @@ class SelectParser {
         direction = 'DESC';
       }
 
-      list.push({ ...(table ? { table } : {}), column, direction });
+      list.push({
+        ...(table ? { table } : {}),
+        ...(tableQuoted ? { tableQuoted: true } : {}),
+        column,
+        ...(quoted ? { quoted: true } : {}),
+        direction,
+      });
       if (this.peek()?.kind === 'comma') {
         this.consume();
         continue;
@@ -858,12 +918,12 @@ class SelectParser {
       const first = this.consume().value;
       if (this.peek()?.kind === 'dot') {
         this.consume();
-        const col = this.parseIdentifier('column');
-        assertNotSystemColumn(col);
-        return { kind: 'column', table: first, column: col };
+        const colMeta = this.parseIdentifierWithMeta('column');
+        assertNotSystemColumn(colMeta.name);
+        return { kind: 'column', table: first, column: colMeta.name, quoted: colMeta.quoted };
       }
       assertNotSystemColumn(first);
-      return { kind: 'column', column: first };
+      return { kind: 'column', column: first, quoted: true };
     }
 
     throw Errors.transform(`refusing: unsupported operand '${t.value}' in WHERE`);
@@ -1001,9 +1061,44 @@ function isComplementaryCmpOp(opA: CmpOp, opB: CmpOp): boolean {
     (x === '=' && (y === '!=' || y === '<>')) ||
     (x === '<' && y === '>=') ||
     (x === '>' && y === '<=') ||
+    (x === '<=' && y === '>=') ||
     (x === 'LIKE' && y === 'NOT LIKE') ||
     (x === 'ILIKE' && y === 'NOT ILIKE');
   return matches(opA, opB) || matches(opB, opA);
+}
+
+function asNumericRange(expr: CmpExprAst): { col: OperandAst; op: '<' | '<=' | '>' | '>='; val: number } | null {
+  const c = canonicalizeCmp(expr);
+  if (c.right.kind !== 'literal' || c.right.valueType !== 'number') return null;
+  if (c.op !== '<' && c.op !== '<=' && c.op !== '>' && c.op !== '>=') return null;
+  return { col: c.left, op: c.op, val: c.right.value as number };
+}
+
+function areOverlappingRangeTautology(a: CmpExprAst, b: CmpExprAst): boolean {
+  const ra = asNumericRange(a);
+  const rb = asNumericRange(b);
+  if (!ra || !rb || !sameOperand(ra.col, rb.col)) return false;
+  const isUpper = (op: string) => op === '<' || op === '<=';
+  const isLower = (op: string) => op === '>' || op === '>=';
+  const pair = (upper: typeof ra, lower: typeof rb): boolean => {
+    if (upper.val > lower.val) return true;
+    if (upper.val === lower.val && (upper.op === '<=' || lower.op === '>=')) return true;
+    return false;
+  };
+  if (isUpper(ra.op) && isLower(rb.op)) return pair(ra, rb);
+  if (isLower(ra.op) && isUpper(rb.op)) return pair(rb, ra);
+  return false;
+}
+
+function sameInItems(a: (LiteralValueAst | ParamValueAst)[], b: (LiteralValueAst | ParamValueAst)[]): boolean {
+  if (a.length !== b.length) return false;
+  const norm = (items: (LiteralValueAst | ParamValueAst)[]) =>
+    items
+      .map((it) => (it.kind === 'param' ? `p:${it.raw.toLowerCase()}` : `l:${it.valueType}:${String(it.value)}`))
+      .sort();
+  const na = norm(a);
+  const nb = norm(b);
+  return na.every((v, i) => v === nb[i]);
 }
 
 function areComplementaryDisjuncts(a: ExprAst, b: ExprAst): boolean {
@@ -1013,7 +1108,15 @@ function areComplementaryDisjuncts(a: ExprAst, b: ExprAst): boolean {
   if (ua.kind === 'is' && ub.kind === 'is' && ua.target === 'NULL' && ub.target === 'NULL') {
     if (ua.negated !== ub.negated && sameOperand(ua.left, ub.left)) return true;
   }
-  // Complementary comparison pairs (e.g. id = 1 OR id != 1, id < 5 OR id >= 5, name LIKE 'a%' OR name NOT LIKE 'a%')
+  // x IN (...) OR x NOT IN (...)
+  if (ua.kind === 'in' && ub.kind === 'in' && ua.negated !== ub.negated) {
+    if (sameOperand(ua.left, ub.left) && sameInItems(ua.items, ub.items)) return true;
+  }
+  // x BETWEEN a AND b OR x NOT BETWEEN a AND b
+  if (ua.kind === 'between' && ub.kind === 'between' && ua.negated !== ub.negated) {
+    if (sameOperand(ua.left, ub.left) && sameOperand(ua.low, ub.low) && sameOperand(ua.high, ub.high)) return true;
+  }
+  // Complementary comparison pairs (e.g. id = 1 OR id != 1, id < 5 OR id >= 5, id <= 5 OR id >= 5, id > 1 OR id < 2, LIKE/NOT LIKE)
   if (ua.kind === 'cmp' && ub.kind === 'cmp') {
     const na = canonicalizeCmp(ua);
     const nb = canonicalizeCmp(ub);
@@ -1027,6 +1130,9 @@ function areComplementaryDisjuncts(a: ExprAst, b: ExprAst): boolean {
       sameOperand(na.right, nb.left) &&
       isComplementaryCmpOp(na.op, flippedB)
     ) {
+      return true;
+    }
+    if (areOverlappingRangeTautology(ua, ub)) {
       return true;
     }
   }
@@ -1102,8 +1208,11 @@ export function evalExprTruth(expr: ExprAst): boolean | 'unknown' {
     }
     case 'in': {
       if (expr.left.kind === 'literal') {
-        const lv = String(expr.left.value);
-        const has = expr.items.some((it) => it.kind === 'literal' && String(it.value) === lv);
+        const leftLit = expr.left;
+        if (leftLit.valueType === 'null') return 'unknown';
+        const has = expr.items.some(
+          (it) => it.kind === 'literal' && it.valueType === leftLit.valueType && it.value === leftLit.value,
+        );
         return expr.negated ? !has : has;
       }
       return 'unknown';
@@ -1220,10 +1329,17 @@ export function escapeSqlString(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
+function formatIdent(name: string, quoted?: boolean): string {
+  if (quoted || RESERVED_WORDS.has(name.toUpperCase())) {
+    return `"${name.replace(/"/g, '""')}"`;
+  }
+  return name;
+}
+
 function serializeOperand(o: OperandAst): string {
   switch (o.kind) {
     case 'column':
-      return o.table ? `${o.table}.${o.column}` : o.column;
+      return o.table ? `${o.table}.${formatIdent(o.column, o.quoted)}` : formatIdent(o.column, o.quoted);
     case 'param':
       return o.raw;
     case 'literal':
@@ -1264,16 +1380,18 @@ export function serializeSelectAst(ast: SelectAst): string {
       ? '*'
       : ast.columns
           .map((c) => {
-            const base = c.table ? `${c.table}.${c.column}` : c.column;
-            return c.alias ? `${base} AS ${c.alias}` : base;
+            const col = formatIdent(c.column, c.quoted);
+            const base = c.table ? `${formatIdent(c.table, c.tableQuoted)}.${col}` : col;
+            return c.alias ? `${base} AS ${formatIdent(c.alias, c.aliasQuoted)}` : base;
           })
           .join(', ');
-  const fromBase = ast.from.schema ? `${ast.from.schema}.${ast.from.table}` : ast.from.table;
-  const fromPart = ast.from.alias ? `${fromBase} AS ${ast.from.alias}` : fromBase;
+  const tbl = formatIdent(ast.from.table, ast.from.tableQuoted);
+  const fromBase = ast.from.schema ? `${formatIdent(ast.from.schema, ast.from.schemaQuoted)}.${tbl}` : tbl;
+  const fromPart = ast.from.alias ? `${fromBase} AS ${formatIdent(ast.from.alias, ast.from.aliasQuoted)}` : fromBase;
   const wherePart = ast.where ? ` WHERE ${serializeExpr(ast.where)}` : '';
   const orderPart =
     ast.orderBy.length > 0
-      ? ` ORDER BY ${ast.orderBy.map((o) => `${o.table ? `${o.table}.` : ''}${o.column} ${o.direction}`).join(', ')}`
+      ? ` ORDER BY ${ast.orderBy.map((o) => `${o.table ? `${formatIdent(o.table, o.tableQuoted)}.` : ''}${formatIdent(o.column, o.quoted)} ${o.direction}`).join(', ')}`
       : '';
   const limitPart = ast.limit !== undefined ? ` LIMIT ${ast.limit}` : '';
   const offsetPart = ast.offset !== undefined ? ` OFFSET ${ast.offset}` : '';
