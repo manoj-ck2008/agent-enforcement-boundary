@@ -170,12 +170,14 @@ node ./dist/cli/cli.js policy lint examples/demo/policy.json
 node ./dist/cli/cli.js simulate examples/demo/policy.json examples/demo/request.json --json
 node ./dist/cli/cli.js approve examples/demo/policy.json examples/demo/request.json --approver lead@acme.com
 node ./dist/cli/cli.js verify-chain receipts.json --key .boundary-keys.json
+node ./dist/cli/cli.js inspect receipts.json --html > report.html
+node ./dist/cli/cli.js policy diff old-policy.json new-policy.json --impact
 node ./dist/cli/cli.js doctor
 ```
 
 ### Python Core SDK (Beta, `sdk/python/boundary_sdk`)
 
-Zero-dependency Python `>= 3.10` package covering SQL AST narrowing (`sql_ast.py`), IPv4/IPv6 CIDR `check_ssrf`, dot-path `filter_rows`, fail-closed `is_attenuated`, and a `Boundary(policy)` runtime (`guard_tool`, `guard_query`, `guard_fetch` with HMAC-SHA256 receipts). Asymmetric Ed25519 approval tokens, DNS-rebinding checks, and receipt chain verification remain TypeScript-only for now.
+Zero-dependency Python `>= 3.10` package covering policy evaluation (`resource`, `when.tenant`, `when.args`, linear globs), SQL AST narrowing (`sql_ast.py`), IPv4/IPv6 CIDR `check_ssrf`, dot-path `filter_rows`, fail-closed `is_attenuated`, and a `Boundary(policy)` runtime (`guard_tool`, `guard_query`, `guard_fetch`, and `verify_receipt_chain` with HMAC-SHA256 receipts). Asymmetric Ed25519 approval tokens, DNS-rebinding checks, and persistent file stores remain TypeScript-only for now.
 
 ```bash
 pip install -e ./sdk/python
@@ -192,7 +194,7 @@ Found a bypass in `simple-select-v2` SQL parsing, IPv4/IPv6 SSRF parsing, or dot
 See [SECURITY.md](SECURITY.md) and [ARCHITECTURE.md](ARCHITECTURE.md) for details:
 - **In-process guard, not a kernel sandbox:** Governs tool, SQL, and HTTP seams inside Node.js or Python. Keep using containers/microVMs for OS-level isolation.
 - **Intentional SQL subset:** Supports single-table `SELECT` (`simple-select-v2`) and fails closed on `JOIN`s, CTEs, subqueries, and SQL functions. Pair with PostgreSQL RLS for defense in depth.
-- **Single-node persistence out of the box:** `JsonFileBoundaryStore` and `MemoryBoundaryStore` cover single-node state; multi-replica Postgres/Redis backends belong behind the exported `AsyncBoundaryStore` interface.
+- **Single-node persistence out of the box:** `JsonFileBoundaryStore` and `MemoryBoundaryStore` cover single-node state via the synchronous `BoundaryStore` contract; `AsyncBoundaryStore` is exported as a reference interface for external multi-replica Postgres/Redis implementations (not yet wired into the sync engine).
 
 ## License
 

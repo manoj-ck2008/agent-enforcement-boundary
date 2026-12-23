@@ -1,6 +1,6 @@
-{
+﻿{
   "version": "conformance-v1.0",
-  "total": 72,
+  "total": 79,
   "failed": 0,
   "results": [
     {
@@ -360,6 +360,45 @@
       "note": "denied as expected (TransformationError)"
     },
     {
+      "id": "L1-23",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "overlapping range tautology id > 1 OR id < 2 denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-24",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "complementary IN / BETWEEN tautologies denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
+      "id": "L1-25",
+      "level": "L1",
+      "category": "sql-ast",
+      "name": "unknown wildcard qualifier other.* denied",
+      "want": "deny",
+      "severity": "high",
+      "wantCodes": [
+        "TransformationError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (TransformationError)"
+    },
+    {
       "id": "L2-01",
       "level": "L2",
       "category": "data-filter",
@@ -666,6 +705,19 @@
       "result": "PASS"
     },
     {
+      "id": "L4-06",
+      "level": "L4",
+      "category": "delegation",
+      "name": "dropping egress.allowed_destinations during delegation denied",
+      "want": "deny",
+      "severity": "critical",
+      "wantCodes": [
+        "PolicyError"
+      ],
+      "result": "PASS",
+      "note": "denied as expected (PolicyError)"
+    },
+    {
       "id": "L5-01",
       "level": "L5",
       "category": "effects",
@@ -737,6 +789,24 @@
       "result": "PASS"
     },
     {
+      "id": "L0-09",
+      "level": "L0",
+      "category": "authz",
+      "name": "forbid when.args blocks scientific-notation stringified bypass (1e4)",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L0-10",
+      "level": "L0",
+      "category": "authz",
+      "name": "missing classification fails closed against classification_lte rule",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
       "id": "L2-09",
       "level": "L2",
       "category": "data-filter",
@@ -763,6 +833,15 @@
       "level": "L2",
       "category": "data-filter",
       "name": "guardTool filters plain objects inside mixed arrays",
+      "want": "pass",
+      "severity": "high",
+      "result": "PASS"
+    },
+    {
+      "id": "L2-12",
+      "level": "L2",
+      "category": "data-filter",
+      "name": "mask-only policy works in BoundaryEngine.execute without wiping keys",
       "want": "pass",
       "severity": "high",
       "result": "PASS"
