@@ -1,5 +1,5 @@
-// Zero-dependency self-contained HTML report generator for `boundary inspect --html`.
-// Strictly escapes all dynamic strings to prevent XSS when inspecting untrusted receipts or payloads.
+// Zero-dependency, air-gapped HTML audit dossier for `boundary inspect <file> --html`.
+// Strictly escapes every dynamic value and enforces a locked-down CSP meta header.
 
 function esc(v: unknown): string {
   return String(v ?? '')
@@ -22,12 +22,44 @@ const HAPPY_PATH = [
   'COMMITTING',
   'COMMITTED',
   'RECEIPTED',
-];
+] as const;
 
-function renderPipeline(data: Record<string, unknown>): string {
+type VerdictTone = 'verified' | 'transform' | 'denied' | 'neutral';
+
+function detectVerdict(data: unknown): { label: string; tone: VerdictTone; subtitle: string } {
+  if (Array.isArray(data)) {
+    return {
+      label: `${data.length} receipt${data.length === 1 ? '' : 's'}`,
+      tone: data.length > 0 ? 'verified' : 'neutral',
+      subtitle: 'Ordered execution receipt chain',
+    };
+  }
+  if (!data || typeof data !== 'object') {
+    return { label: 'Record', tone: 'neutral', subtitle: 'Offline boundary inspection' };
+  }
+  const d = data as Record<string, unknown>;
+  const decision = typeof d.decision === 'string' ? d.decision : '';
+  const state = typeof d.state === 'string' ? d.state : '';
+  if (decision === 'DENY' || (state !== '' && !HAPPY_PATH.includes(state as (typeof HAPPY_PATH)[number]))) {
+    return { label: state || 'Denied', tone: 'denied', subtitle: typeof d.reason === 'string' ? d.reason : 'Blocked fail-closed at boundary' };
+  }
+  if (decision === 'TRANSFORM') {
+    return { label: state || 'Transformed', tone: 'transform', subtitle: typeof d.reason === 'string' ? d.reason : 'Query and response narrowed' };
+  }
+  if (decision === 'ALLOW' || state === 'RECEIPTED' || typeof d.signature === 'string') {
+    return { label: state || decision || 'Signed receipt', tone: 'verified', subtitle: typeof d.reason === 'string' ? d.reason : 'Cryptographically attested execution' };
+  }
+  if (Array.isArray(d.rules)) {
+    return { label: 'Policy', tone: 'neutral', subtitle: `Version ${String(d.policy_version ?? 'unversioned')} (${d.rules.length} rules)` };
+  }
+  return { label: 'Artifact', tone: 'neutral', subtitle: 'Offline boundary inspection' };
+}
+
+function renderStateRail(data: Record<string, unknown>): string {
   const trace = Array.isArray(data.trace) ? (data.trace as { from?: string; to?: string }[]) : [];
   const state = typeof data.state === 'string' ? data.state : '';
   if (trace.length === 0 && !state) return '';
+
   const visited = new Set<string>();
   for (const step of trace) {
     if (step.from) visited.add(step.from);
@@ -35,104 +67,472 @@ function renderPipeline(data: Record<string, unknown>): string {
   }
   if (state) visited.add(state);
   const terminal = state || (trace.length > 0 ? String(trace[trace.length - 1].to ?? '') : '');
-  const isErr = terminal !== '' && !HAPPY_PATH.includes(terminal);
+  const isFailure = terminal !== '' && !HAPPY_PATH.includes(terminal as (typeof HAPPY_PATH)[number]);
 
-  const pills = HAPPY_PATH.map((s) => {
-    const cls = visited.has(s) ? (s === terminal ? 'pill current' : 'pill pass') : 'pill idle';
-    return `<span class="${cls}">${esc(s)}</span>`;
-  });
-  if (isErr) {
-    pills.push(`<span class="pill err">${esc(terminal)}</span>`);
-  }
-  return `<section class="card"><h2>Execution State Pipeline</h2><div class="pipeline">${pills.join('<span class="arrow">&rarr;</span>')}</div></section>`;
+  const nodes = HAPPY_PATH.map((step, idx) => {
+    const num = String(idx + 1).padStart(2, '0');
+    const reached = visited.has(step);
+    const active = step === terminal;
+    const cls = active ? 'rail-node active' : reached ? 'rail-node passed' : 'rail-node pending';
+    const label = step.charAt(0) + step.slice(1).toLowerCase();
+    return `<li class="${cls}"><span class="rail-num">${num}</span><span class="rail-label">${esc(label)}</span></li>`;
+  }).join('');
+
+  const failureSpur = isFailure
+    ? `<div class="rail-break" role="status"><span class="break-dot"></span>Terminated fail-closed in <code>${esc(terminal)}</code></div>`
+    : '';
+
+  return `<section class="band">
+    <div class="band-head">
+      <h2>Enforcement pipeline</h2>
+      <span class="band-note">${trace.length} state transition${trace.length === 1 ? '' : 's'}</span>
+    </div>
+    <ol class="rail" aria-label="11-state enforcement progression">${nodes}</ol>
+    ${failureSpur}
+  </section>`;
 }
 
-function renderSqlCard(data: Record<string, unknown>): string {
+function renderSummary(data: Record<string, unknown>): string {
+  const fields: [string, string][] = [
+    ['Action', 'action_id'],
+    ['Principal', 'principal'],
+    ['Resource', 'resource'],
+    ['Operation', 'operation'],
+    ['Decision', 'decision'],
+    ['Effect status', 'effect_status'],
+    ['Replayed', 'replayed'],
+    ['Policy version', 'policy_version'],
+  ];
+  const receiptObj = data.receipt && typeof data.receipt === 'object' ? (data.receipt as Record<string, unknown>) : null;
+  const rows: string[] = [];
+  for (const [label, key] of fields) {
+    const val = data[key] ?? receiptObj?.[key];
+    if (val === undefined) continue;
+    const text = typeof val === 'object' ? JSON.stringify(val) : String(val);
+    rows.push(`<div class="fact"><dt>${esc(label)}</dt><dd>${esc(text)}</dd></div>`);
+  }
+  if (rows.length === 0) return '';
+  return `<section class="band">
+    <div class="band-head"><h2>Execution record</h2></div>
+    <dl class="facts">${rows.join('')}</dl>
+  </section>`;
+}
+
+function renderSqlSection(data: Record<string, unknown>): string {
   if (typeof data.effective_sql !== 'string') return '';
-  return `<section class="card"><h2>Effective SQL (AST Narrowed)</h2><pre class="sql">${esc(data.effective_sql)}</pre></section>`;
+  return `<section class="band">
+    <div class="band-head">
+      <h2>AST-narrowed SQL</h2>
+      <button type="button" class="action-btn" data-copy="${esc(data.effective_sql)}">Copy SQL</button>
+    </div>
+    <pre class="code-block sql-block"><code>${esc(data.effective_sql)}</code></pre>
+  </section>`;
+}
+
+function renderFilteredRows(data: Record<string, unknown>): string {
+  if (!Array.isArray(data.filtered_rows)) return '';
+  const rows = data.filtered_rows as Record<string, unknown>[];
+  if (rows.length === 0) {
+    return `<section class="band">
+      <div class="band-head"><h2>Model-visible output</h2><span class="band-note">0 rows</span></div>
+      <p class="empty-note">No rows were released to the caller.</p>
+    </section>`;
+  }
+  const cols = [...new Set(rows.flatMap((r) => (r && typeof r === 'object' ? Object.keys(r) : [])))];
+  const head = cols.map((c) => `<th>${esc(c)}</th>`).join('');
+  const body = rows
+    .map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(typeof r[c] === 'object' ? JSON.stringify(r[c]) : r[c] ?? '')}</td>`).join('')}</tr>`)
+    .join('');
+  return `<section class="band">
+    <div class="band-head"><h2>Model-visible output</h2><span class="band-note">${rows.length} row${rows.length === 1 ? '' : 's'}</span></div>
+    <div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>
+  </section>`;
+}
+
+function renderCryptoProof(data: Record<string, unknown>): string {
+  const r =
+    data.receipt && typeof data.receipt === 'object'
+      ? (data.receipt as Record<string, unknown>)
+      : typeof data.signature === 'string'
+        ? data
+        : null;
+  if (!r) return '';
+
+  const rawProofFields: [string, unknown][] = [
+    ['Policy hash', r.policy_hash],
+    ['Input hash', r.input_hash],
+    ['Effective request hash', r.effective_request_hash],
+    ['Output hash', r.output_hash],
+    ['Previous receipt hash', r.prev_receipt_hash === null ? 'Genesis (null)' : r.prev_receipt_hash],
+    ['Sequence', r.sequence],
+    ['Key ID', r.kid],
+    ['Approval ID', r.approval_id],
+    ['Timestamp', r.timestamp],
+    ['Expires at', r.expires_at],
+    ['Ed25519 signature', r.signature],
+  ];
+  const proofFields = rawProofFields.filter(([, v]) => v !== undefined);
+
+  if (proofFields.length === 0) return '';
+  const items = proofFields
+    .map(([label, val]) => {
+      const s = String(val);
+      return `<div class="proof-row"><dt>${esc(label)}</dt><dd class="mono">${esc(s)}</dd></div>`;
+    })
+    .join('');
+
+  return `<section class="band">
+    <div class="band-head">
+      <h2>Cryptographic proof</h2>
+      ${typeof r.signature === 'string' ? `<button type="button" class="action-btn" data-copy="${esc(r.signature)}">Copy signature</button>` : ''}
+    </div>
+    <dl class="proof-list">${items}</dl>
+  </section>`;
 }
 
 function renderReceiptChain(items: unknown[]): string {
   const rows = items
     .filter((it): it is Record<string, unknown> => it !== null && typeof it === 'object')
     .map((r, i) => {
-      const prev = r.prev_receipt_hash === null ? 'GENESIS (null)' : String(r.prev_receipt_hash ?? '').slice(0, 16) + '...';
-      const sig = String(r.signature ?? '').slice(0, 20) + '...';
-      return `<tr><td>${esc(r.sequence ?? i)}</td><td>${esc(r.operation ?? '')}</td><td>${esc(r.principal ?? '')}</td><td><span class="badge">${esc(r.decision ?? '')}</span></td><td>${esc(r.effect_status ?? '')}</td><td class="mono">${esc(prev)}</td><td class="mono">${esc(sig)}</td></tr>`;
+      const linkLabel = r.prev_receipt_hash === null ? 'Genesis' : String(r.prev_receipt_hash ?? '').slice(0, 14) + '...';
+      const sig = String(r.signature ?? '').slice(0, 18) + '...';
+      const tone = r.decision === 'DENY' ? 'tag denied' : r.decision === 'TRANSFORM' ? 'tag transform' : 'tag verified';
+      return `<tr>
+        <td class="num">${esc(r.sequence ?? i)}</td>
+        <td class="mono">${esc(r.operation ?? '')}</td>
+        <td>${esc(r.principal ?? '')}</td>
+        <td><span class="${tone}">${esc(r.decision ?? '')}</span></td>
+        <td class="mono">${esc(r.effect_status ?? '')}</td>
+        <td class="mono muted">${esc(linkLabel)}</td>
+        <td class="mono muted">${esc(sig)}</td>
+      </tr>`;
     })
     .join('');
-  return `<section class="card"><h2>Receipt Hash Chain (${items.length} links)</h2><div class="table-wrap"><table><thead><tr><th>Seq</th><th>Operation</th><th>Principal</th><th>Decision</th><th>Effect</th><th>Prev Hash</th><th>Signature</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
-}
 
-function renderSummary(data: Record<string, unknown>): string {
-  const keys = ['decision', 'state', 'reason', 'replayed', 'policy_version', 'action_id', 'principal', 'resource', 'operation', 'effect_status'];
-  const entries = keys.filter((k) => data[k] !== undefined);
-  if (entries.length === 0) return '';
-  const items = entries
-    .map((k) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${esc(typeof data[k] === 'object' ? JSON.stringify(data[k]) : data[k])}</div></div>`)
-    .join('');
-  return `<section class="card"><h2>Summary</h2><div class="grid">${items}</div></section>`;
+  return `<section class="band">
+    <div class="band-head">
+      <h2>Receipt hash chain</h2>
+      <span class="band-note">${items.length} link${items.length === 1 ? '' : 's'}</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Seq</th><th>Operation</th><th>Principal</th><th>Decision</th><th>Effect</th><th>Prev link</th><th>Signature</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </section>`;
 }
 
 export function renderInspectHtml(data: unknown, title = 'Agent Enforcement Boundary Report'): string {
   const isArray = Array.isArray(data);
   const rec = !isArray && data !== null && typeof data === 'object' ? (data as Record<string, unknown>) : {};
-  const bodySections = isArray
+  const verdict = detectVerdict(data);
+  const rawJson = JSON.stringify(data, null, 2);
+
+  const sections = isArray
     ? renderReceiptChain(data)
-    : `${renderSummary(rec)}${renderPipeline(rec)}${renderSqlCard(rec)}`;
+    : `${renderStateRail(rec)}${renderSummary(rec)}${renderSqlSection(rec)}${renderFilteredRows(rec)}${renderCryptoProof(rec)}`;
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
 <title>${esc(title)}</title>
 <style>
-  :root { --bg:#0b1020; --panel:#121a2e; --border:#24324f; --text:#e5ecf8; --muted:#93a4c3; --ok:#2dd4bf; --ok-bg:#0d2f33; --err:#fb7185; --err-bg:#3b1220; --accent:#60a5fa; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top right,#162447,var(--bg) 55%); color:var(--text); padding:28px; }
-  .wrap { max-width:1100px; margin:0 auto; }
-  header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px; padding-bottom:14px; border-bottom:1px solid var(--border); }
-  h1 { font-size:20px; margin:0; letter-spacing:-0.01em; }
-  .sub { color:var(--muted); font-size:12px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:18px 20px; margin-bottom:16px; box-shadow:0 8px 24px rgba(0,0,0,.25); }
-  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
-  .kv { background:rgba(255,255,255,.02); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
-  .k { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
-  .v { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:13px; margin-top:4px; word-break:break-word; }
-  .pipeline { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-  .pill { font-size:11px; font-weight:600; padding:5px 9px; border-radius:999px; border:1px solid var(--border); }
-  .pill.pass { color:var(--ok); background:var(--ok-bg); border-color:#155e63; }
-  .pill.current { color:#0b1020; background:var(--ok); border-color:var(--ok); }
-  .pill.err { color:var(--err); background:var(--err-bg); border-color:#881337; }
-  .pill.idle { color:var(--muted); opacity:.5; }
-  .arrow { color:var(--muted); font-size:12px; }
-  pre { margin:0; padding:14px; border-radius:8px; background:#070b16; border:1px solid var(--border); overflow:auto; font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; color:#dbeafe; }
-  pre.sql { color:#6ee7b7; }
-  .table-wrap { overflow:auto; }
-  table { width:100%; border-collapse:collapse; font-size:12px; }
-  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); }
-  th { color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.05em; font-size:11px; }
-  .badge { display:inline-block; padding:2px 7px; border-radius:6px; background:var(--ok-bg); color:var(--ok); font-weight:600; font-size:11px; }
-  .mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; color:var(--muted); }
+  :root {
+    --canvas: #f7f7f5;
+    --sheet: #ffffff;
+    --ink: #141413;
+    --muted: #57534e;
+    --line: #e4e4e0;
+    --subtle: #f3f3ef;
+    --verified: #0f766e;
+    --verified-bg: #f0fdfa;
+    --transform: #1d4ed8;
+    --transform-bg: #eff6ff;
+    --denied: #9f1239;
+    --denied-bg: #fff1f2;
+    --focus: #1d4ed8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #111214;
+      --sheet: #181a1e;
+      --ink: #f2f2f0;
+      --muted: #9ca3af;
+      --line: #2a2e35;
+      --subtle: #202329;
+      --verified: #2dd4bf;
+      --verified-bg: #0f2928;
+      --transform: #60a5fa;
+      --transform-bg: #172542;
+      --denied: #fb7185;
+      --denied-bg: #351521;
+      --focus: #60a5fa;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--canvas);
+    color: var(--ink);
+    font: 15px/1.55 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    padding: 32px 20px 56px;
+  }
+  .sheet {
+    max-width: 960px;
+    margin: 0 auto;
+    background: var(--sheet);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .doc-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 28px 32px 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  .doc-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+  }
+  .doc-sub {
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 14px;
+    max-width: 68ch;
+  }
+  .head-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .verdict {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+  }
+  .verdict::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .verdict.verified { color: var(--verified); background: var(--verified-bg); border-color: color-mix(in srgb, var(--verified) 28%, transparent); }
+  .verdict.transform { color: var(--transform); background: var(--transform-bg); border-color: color-mix(in srgb, var(--transform) 28%, transparent); }
+  .verdict.denied { color: var(--denied); background: var(--denied-bg); border-color: color-mix(in srgb, var(--denied) 28%, transparent); }
+  .verdict.neutral { color: var(--muted); background: var(--subtle); }
+  .action-btn {
+    appearance: none;
+    background: var(--sheet);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font: 500 13px/1.3 inherit;
+    cursor: pointer;
+  }
+  .action-btn:hover { background: var(--subtle); }
+  .action-btn:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .band {
+    padding: 22px 32px;
+    border-bottom: 1px solid var(--line);
+  }
+  .band:last-child { border-bottom: 0; }
+  .band-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .band-note { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .rail {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 8px;
+  }
+  .rail-node {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 12.5px;
+  }
+  .rail-num {
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+  .rail-label { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rail-node.passed { background: var(--verified-bg); border-color: color-mix(in srgb, var(--verified) 30%, transparent); color: var(--verified); }
+  .rail-node.passed .rail-num { color: var(--verified); }
+  .rail-node.active { background: var(--verified); border-color: var(--verified); color: #ffffff; }
+  .rail-node.active .rail-num { color: rgba(255, 255, 255, 0.8); }
+  .rail-node.pending { color: var(--muted); opacity: 0.55; }
+  .rail-break {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-left: 3px solid var(--denied);
+    background: var(--denied-bg);
+    color: var(--denied);
+    font-size: 13.5px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .break-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--denied); flex: none; }
+  .facts {
+    margin: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 14px 20px;
+  }
+  .fact dt { font-size: 12.5px; color: var(--muted); margin-bottom: 2px; }
+  .fact dd { margin: 0; font-size: 14px; font-weight: 500; word-break: break-word; }
+  .proof-list {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 1fr;
+    border-top: 1px solid var(--line);
+  }
+  .proof-row {
+    display: grid;
+    grid-template-columns: 185px 1fr;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+    align-items: baseline;
+  }
+  .proof-row dt { font-size: 13px; color: var(--muted); }
+  .proof-row dd { margin: 0; font-size: 12.5px; word-break: break-all; }
+  .code-block {
+    margin: 0;
+    padding: 14px 16px;
+    background: var(--subtle);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    overflow: auto;
+    font: 12.5px/1.6 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  .sql-block { border-left: 3px solid var(--transform); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 12.5px; }
+  .num { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12.5px; }
+  .muted { color: var(--muted); }
+  .empty-note { margin: 0; color: var(--muted); font-size: 14px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .tag.verified { color: var(--verified); background: var(--verified-bg); }
+  .tag.transform { color: var(--transform); background: var(--transform-bg); }
+  .tag.denied { color: var(--denied); background: var(--denied-bg); }
+  details summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--ink);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details summary::-webkit-details-marker { display: none; }
+  details[open] summary { margin-bottom: 12px; }
+  .doc-foot {
+    padding: 14px 32px;
+    color: var(--muted);
+    font-size: 12.5px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  @media (max-width: 640px) {
+    body { padding: 14px 10px 32px; }
+    .doc-head, .band, .doc-foot { padding-left: 18px; padding-right: 18px; }
+    .proof-row { grid-template-columns: 1fr; gap: 2px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+  @media print {
+    body { background: #ffffff; padding: 0; }
+    .sheet { border: 0; max-width: none; }
+    .action-btn { display: none; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
+<main class="sheet">
+  <header class="doc-head">
     <div>
-      <h1>${esc(title)}</h1>
-      <div class="sub">Zero-dependency offline inspection report generated by agent-enforcement-boundary</div>
+      <h1 class="doc-title">${esc(title)}</h1>
+      <p class="doc-sub">${esc(verdict.subtitle)}</p>
     </div>
-    <span class="badge">OFFLINE</span>
+    <div class="head-right">
+      <span class="verdict ${verdict.tone}">${esc(verdict.label)}</span>
+      <button type="button" class="action-btn" data-copy="${esc(rawJson)}">Copy JSON</button>
+      <button type="button" class="action-btn" data-print="1">Print</button>
+    </div>
   </header>
-  ${bodySections}
-  <section class="card">
-    <h2>Raw JSON Payload</h2>
-    <pre>${esc(JSON.stringify(data, null, 2))}</pre>
+  ${sections}
+  <section class="band">
+    <details>
+      <summary><span>Raw JSON payload</span><span class="band-note">Click to expand</span></summary>
+      <pre class="code-block"><code>${esc(rawJson)}</code></pre>
+    </details>
   </section>
-</div>
+  <footer class="doc-foot">
+    <span>Agent Enforcement Boundary offline inspection dossier</span>
+    <span>Zero external assets loaded</span>
+  </footer>
+</main>
+<script>
+document.addEventListener('click', function (ev) {
+  var btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+  if (!btn) return;
+  if (btn.dataset.print) { window.print(); return; }
+  var text = btn.dataset.copy;
+  if (text !== undefined && navigator.clipboard && navigator.clipboard.writeText) {
+    var prev = btn.textContent;
+    navigator.clipboard.writeText(text).then(function () {
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = prev; }, 1400);
+    }).catch(function () {});
+  }
+});
+</script>
 </body>
 </html>
 `;

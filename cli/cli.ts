@@ -8,14 +8,13 @@ import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy,
 import { verifyReceipt, verifyReceiptChain, generateEd25519 } from '../core/receipts.js';
 import { createApprovalToken } from '../core/approval.js';
 import { validateBoundaryConfig } from '../core/config.js';
-import { pgExplain } from '../adapters/postgres.js';
 import { renderInspectHtml } from './visualize.js';
 import type { PolicyFile, AgentRequest, Receipt } from '../core/types.js';
 
 const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function readJson(p: string): unknown {
-  return JSON.parse(readFileSync(p, 'utf8'));
+  return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
 }
 
 function out(json: boolean, obj: unknown, text: string): void {
@@ -84,7 +83,13 @@ function loadKeys(keyFile?: string): { publicKey: string; privateKey: string } {
 function engineFor(policyPath: string): BoundaryEngine {
   const keys = loadKeys();
   const policy = readJson(policyPath) as PolicyFile;
-  return new BoundaryEngine({ policy, privateKeyPem: keys.privateKey, publicKeyPem: keys.publicKey, logLevel: 'warn' });
+  return new BoundaryEngine({
+    policy,
+    privateKeyPem: keys.privateKey,
+    publicKeyPem: keys.publicKey,
+    logLevel: 'warn',
+    validatePolicyOnInit: true,
+  });
 }
 
 function need(positional: string[], n: number, usage: string): number | null {
@@ -452,7 +457,6 @@ async function main(): Promise<number> {
       console.log(
         'SDK adapters:\n- import { createBoundary, createMcpToolGuard, guardPgPool, guardToolMap } from "agent-enforcement-boundary"',
       );
-      void pgExplain;
       return 0;
     }
     default: {
