@@ -6,7 +6,7 @@ const LEGAL: Record<string, ActionState[]> = {
   IDENTIFIED: ['NORMALIZED', 'INVALID'],
   NORMALIZED: ['AUTHORIZED', 'DENIED'],
   AUTHORIZED: ['TRANSFORMED', 'TRANSFORMATION_ERROR'],
-  TRANSFORMED: ['EXECUTING', 'TRANSFORMATION_ERROR'],
+  TRANSFORMED: ['EXECUTING', 'TRANSFORMATION_ERROR', 'EFFECT_COMMIT_ERROR'],
   EXECUTING: ['OBSERVED', 'EXECUTION_ERROR', 'TIMEOUT', 'UNKNOWN'],
   OBSERVED: ['FILTERED', 'RESPONSE_POLICY_ERROR', 'UNKNOWN'],
   FILTERED: ['COMMITTING', 'EFFECT_COMMIT_ERROR'],
@@ -37,7 +37,7 @@ export function assertTransition(from: ActionState, to: ActionState): void {
     if (to === 'POLICY_ERROR' && (from === 'NORMALIZED' || from === 'IDENTIFIED')) return;
     // INVALID covers identity + normalization failures (F09/F10)
     if (to === 'INVALID' && (from === 'RECEIVED' || from === 'IDENTIFIED')) return;
-    // F08: CANCELLED only from pre-commit states — never skips the I7 chain into commit.
+    // F08: CANCELLED only from pre-commit states; never skips the I7 chain into commit.
     if (to === 'CANCELLED' && ['RECEIVED', 'IDENTIFIED', 'NORMALIZED', 'AUTHORIZED', 'TRANSFORMED', 'EXECUTING', 'OBSERVED', 'FILTERED', 'COMMITTING'].includes(from)) return;
     throw Errors.state(`illegal transition ${from} -> ${to}`);
   }

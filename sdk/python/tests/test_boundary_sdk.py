@@ -601,6 +601,12 @@ class TestPythonBoundarySdk(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     b.check_ssrf(url)
 
+        # Boundary.__init__ rejects malformed policy fail-closed, narrow_select rejects max_rows < 1
+        with self.assertRaises(ValueError):
+            b.Boundary({"policy_version": "", "rules": []})
+        with self.assertRaises(ValueError):
+            b.narrow_select("SELECT id FROM t", ["id"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

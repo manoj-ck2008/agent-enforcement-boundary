@@ -59,6 +59,14 @@ export interface NarrowOpts {
 
 /** Non-expanding AST narrowing (I2): selected fields ⊆ allowed, limit ≤ max, tenant predicate ANDed. */
 export function narrowSelect(sql: string, opts: NarrowOpts): { effective_sql: string; removed_fields: string[] } {
+  if (!Number.isInteger(opts.max_rows) || opts.max_rows < 1) {
+    throw Errors.transform(`refusing: max_rows must be a positive integer, got ${String(opts.max_rows)}`);
+  }
+  const hasTenantField = opts.tenant_field !== undefined && opts.tenant_field !== '';
+  const hasTenantValue = opts.tenant_value !== undefined && opts.tenant_value !== '';
+  if (hasTenantField !== hasTenantValue) {
+    throw Errors.transform('refusing: tenant_field and tenant_value must both be provided together');
+  }
   const ast = parseSelectAst(sql);
 
   if (opts.allowed_tables !== undefined) {

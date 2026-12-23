@@ -57,7 +57,7 @@ const SYSTEM_COLUMNS = new Set([
 
 export function tokenizeSql(sql: string): SqlToken[] {
   if (typeof sql !== 'string') throw Errors.transform('refusing: SQL must be a string');
-  if (sql.length > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
+  if (Buffer.byteLength(sql, 'utf8') > 8192) throw Errors.transform('refusing: SQL exceeds 8KB bound (DoS guard)');
 
   const tokens: SqlToken[] = [];
   let i = 0;

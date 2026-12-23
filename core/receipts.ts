@@ -22,6 +22,15 @@ export interface VerifyReceiptOpts {
   allowMissingExpiry?: boolean;
 }
 
+export interface VerifyReceiptChainOpts extends VerifyReceiptOpts {
+  /** Expected sequence number of receipts[0] (defaults to 0 for full chains from genesis). */
+  startSequence?: number;
+  /** Expected prev_receipt_hash of receipts[0] (defaults to null for genesis). */
+  anchorPrevHash?: string | null;
+  /** Optional key resolver for key-rotation verification by receipt kid. */
+  resolvePublicKey?: (kid?: string) => string | undefined;
+}
+
 export interface ReceiptChainVerification {
   valid: boolean;
   brokenAtIndex?: number;
@@ -50,16 +59,22 @@ export function defaultExpiry(fromIso?: string, hours = 24): string {
 }
 
 export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: VerifyReceiptOpts): boolean {
+  if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.signature !== 'string' || r.signature.length === 0) {
+    return false;
+  }
+  if (typeof publicKeyPem !== 'string' || publicKeyPem.length === 0) {
+    return false;
+  }
   const { signature, ...unsigned } = r;
-  const payload = Buffer.from(canonicalize(unsigned), 'utf8');
   try {
+    const payload = Buffer.from(canonicalize(unsigned), 'utf8');
     const ok = verify(null, payload, createPublicKey(publicKeyPem), Buffer.from(signature, 'base64'));
     if (!ok) return false;
   } catch {
     return false;
   }
   if (opts?.enforceExpiry === false) return true; // explicit opt-out (testing only, never prod)
-  // F20: strict by default — a receipt without expiry verifies FOREVER otherwise.
+  // F20: strict by default; a receipt without expiry would otherwise verify forever.
   if (!r.expires_at) return opts?.allowMissingExpiry === true;
   const now = opts?.now ?? Date.now();
   const exp = Date.parse(r.expires_at);
@@ -67,28 +82,35 @@ export function verifyReceipt(r: Receipt, publicKeyPem: string, opts?: VerifyRec
   return true;
 }
 
-/** Verify cryptographic integrity and continuity of an ordered receipt hash-chain. */
+/** Verify cryptographic integrity and continuity of an ordered receipt hash-chain or anchored segment. */
 export function verifyReceiptChain(
   receipts: Receipt[],
   publicKeyPem: string,
-  opts?: VerifyReceiptOpts,
+  opts?: VerifyReceiptChainOpts,
 ): ReceiptChainVerification {
   if (!Array.isArray(receipts)) {
     return { valid: false, brokenAtIndex: 0, reason: 'receipts must be an array' };
   }
+  const startSeq = opts?.startSequence ?? 0;
+  const anchorPrev = opts?.anchorPrevHash !== undefined ? opts.anchorPrevHash : null;
   for (let i = 0; i < receipts.length; i++) {
     const r = receipts[i];
-    if (!verifyReceipt(r, publicKeyPem, opts)) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      return { valid: false, brokenAtIndex: i, reason: `receipt at index ${i} is not an object` };
+    }
+    const keyForReceipt = opts?.resolvePublicKey ? opts.resolvePublicKey(r.kid) : publicKeyPem;
+    if (!keyForReceipt || !verifyReceipt(r, keyForReceipt, opts)) {
       return { valid: false, brokenAtIndex: i, reason: `receipt signature or expiry invalid at index ${i}` };
     }
-    if (r.sequence !== i) {
+    const expectedSeq = startSeq + i;
+    if (r.sequence !== expectedSeq) {
       return {
         valid: false,
         brokenAtIndex: i,
-        reason: `sequence mismatch at index ${i}: expected ${i}, got ${String(r.sequence)}`,
+        reason: `sequence mismatch at index ${i}: expected ${expectedSeq}, got ${String(r.sequence)}`,
       };
     }
-    const expectedPrev = i === 0 ? null : hashValue(receipts[i - 1]);
+    const expectedPrev = i === 0 ? anchorPrev : hashValue(receipts[i - 1]);
     if (r.prev_receipt_hash !== expectedPrev) {
       return {
         valid: false,

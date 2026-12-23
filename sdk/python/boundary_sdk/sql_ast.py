@@ -86,7 +86,7 @@ class Token:
 def tokenize_sql(sql: str) -> list[Token]:
     if not isinstance(sql, str):
         raise ValueError("refusing: SQL must be a string")
-    if len(sql) > 8192:
+    if len(sql.encode("utf-8")) > 8192:
         raise ValueError("refusing: SQL exceeds 8KB bound")
 
     tokens: list[Token] = []
@@ -1082,6 +1082,10 @@ def narrow_select(
     denied_fields: list[str] | None = None,
     allowed_tables: list[str] | None = None,
 ) -> dict:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise ValueError(f"refusing: max_rows must be a positive integer, got {max_rows!r}")
+    if tenant_value is not None and (not isinstance(tenant_field, str) or not tenant_field):
+        raise ValueError("refusing: tenant_value requires a non-empty tenant_field")
     ast = parse_select_ast(sql)
 
     if allowed_tables is not None:

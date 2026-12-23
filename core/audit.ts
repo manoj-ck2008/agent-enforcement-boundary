@@ -1,7 +1,28 @@
 // Stable audit-event schema (§55). Machine-readable, redacted by construction.
 import type { AuditEvent, AuditEventType } from './types.js';
 
-const REDACT_KEYS = new Set(['password', 'passwd', 'secret', 'token', 'api_key', 'apikey', 'authorization', 'cookie', 'set-cookie', 'private_key', 'ssn', 'salary', 'private_notes']);
+export const REDACT_KEYS = new Set([
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'api_key',
+  'apikey',
+  'x-api-key',
+  'x-auth-token',
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'private_key',
+  'access_token',
+  'refresh_token',
+  'credit_card',
+  'card_number',
+  'ssn',
+  'salary',
+  'private_notes',
+]);
 
 export function redactValue(key: string, value: unknown): unknown {
   if (REDACT_KEYS.has(key.toLowerCase())) return '[REDACTED]';
@@ -9,18 +30,37 @@ export function redactValue(key: string, value: unknown): unknown {
   return value;
 }
 
-export function redactObject(o: Record<string, unknown>): Record<string, unknown> {
+function redactArray(arr: unknown[], depth: number): unknown[] {
+  if (depth >= 16) return ['[TRUNCATED]'];
+  return arr.map((e) => {
+    if (Array.isArray(e)) return redactArray(e, depth + 1);
+    if (e !== null && typeof e === 'object') return redactObjectInner(e as Record<string, unknown>, depth + 1);
+    return typeof e === 'string' && e.length > 4096 ? e.slice(0, 4096) + '…[TRUNCATED]' : e;
+  });
+}
+
+function redactObjectInner(o: Record<string, unknown>, depth: number): Record<string, unknown> {
+  if (depth >= 16) return { _truncated: true };
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(o)) {
-    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = redactObject(v as Record<string, unknown>);
-    } else if (Array.isArray(v)) {
-      out[k] = v.map((e) => (e !== null && typeof e === 'object' ? redactObject(e as Record<string, unknown>) : redactValue(k, e)));
+    // Check sensitive key FIRST so entire sensitive subtrees (objects or arrays) are redacted as a unit.
+    if (REDACT_KEYS.has(k.toLowerCase())) {
+      out[k] = '[REDACTED]';
+      continue;
+    }
+    if (Array.isArray(v)) {
+      out[k] = redactArray(v, depth + 1);
+    } else if (v !== null && typeof v === 'object') {
+      out[k] = redactObjectInner(v as Record<string, unknown>, depth + 1);
     } else {
       out[k] = redactValue(k, v);
     }
   }
   return out;
+}
+
+export function redactObject(o: Record<string, unknown>): Record<string, unknown> {
+  return redactObjectInner(o, 0);
 }
 
 export function makeAuditEvent(

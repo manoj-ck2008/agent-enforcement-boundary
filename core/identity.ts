@@ -12,16 +12,37 @@ export interface IdentityContext {
   delegation_chain: string[];
 }
 
+const VALID_PRINCIPAL_TYPES = new Set(['agent', 'human', 'service', 'tool']);
+
 export function resolveIdentity(p: Principal): IdentityContext {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) {
+    throw Errors.policy('principal must be an object');
+  }
+  if (!VALID_PRINCIPAL_TYPES.has(p.type)) {
+    throw Errors.policy(`principal.type is invalid: ${String(p.type)}`);
+  }
   validatePrincipalId(p.id);
   if (p.tenant !== undefined) validateTenant(p.tenant);
+  if (p.region !== undefined) {
+    if (typeof p.region !== 'string' || p.region.length === 0 || p.region.length > 64 || /[\u0000-\u001F\u007F]/.test(p.region)) {
+      throw Errors.policy('principal.region is invalid');
+    }
+  }
+  if (p.delegated_from !== undefined) {
+    if (!Array.isArray(p.delegated_from) || p.delegated_from.length > 32) {
+      throw Errors.policy('principal.delegated_from must be an array of at most 32 ids');
+    }
+    for (const parentId of p.delegated_from) {
+      validatePrincipalId(parentId);
+    }
+  }
   if (p.type === 'agent') {
     return { agent: p.id, tenant: p.tenant ?? 'default', region: p.region, delegation_chain: [...(p.delegated_from ?? [])] };
   }
   if (p.type === 'human') {
-    return { human: p.id, agent: p.id, tenant: p.tenant ?? 'default', delegation_chain: [...(p.delegated_from ?? [])] };
+    return { human: p.id, agent: p.id, tenant: p.tenant ?? 'default', region: p.region, delegation_chain: [...(p.delegated_from ?? [])] };
   }
-  return { agent: p.id, service: p.type === 'service' ? p.id : undefined, tool: p.type === 'tool' ? p.id : undefined, tenant: p.tenant ?? 'default', delegation_chain: [...(p.delegated_from ?? [])] };
+  return { agent: p.id, service: p.type === 'service' ? p.id : undefined, tool: p.type === 'tool' ? p.id : undefined, tenant: p.tenant ?? 'default', region: p.region, delegation_chain: [...(p.delegated_from ?? [])] };
 }
 
 /** U7: never trust user-provided identity strings without validation. */

@@ -20,6 +20,7 @@ export interface EffectRecord {
   commit_id?: string;
   provider_correlation?: string;
   cached_output?: CachedEffectOutput;
+  cached_output_omitted?: boolean;
   created_at?: string;
   expires_at?: string;
   stage: EffectStage;
@@ -169,9 +170,13 @@ export class EffectLedger {
         const serialized = JSON.stringify(cached_output);
         if (Buffer.byteLength(serialized, 'utf8') <= MAX_CACHED_OUTPUT_BYTES) {
           rec.cached_output = cached_output;
+          rec.cached_output_omitted = false;
+        } else {
+          rec.cached_output_omitted = true;
         }
       } catch {
         // Non-serializable raw output is intentionally omitted from replay cache
+        rec.cached_output_omitted = true;
       }
     }
     this.store?.putEffect(rec);
@@ -218,6 +223,7 @@ export class EffectLedger {
         ...(typeof rec.commit_id === 'string' ? { commit_id: rec.commit_id } : {}),
         ...(typeof rec.provider_correlation === 'string' ? { provider_correlation: rec.provider_correlation } : {}),
         ...(rec.cached_output && typeof rec.cached_output === 'object' ? { cached_output: rec.cached_output as CachedEffectOutput } : {}),
+        ...(typeof rec.cached_output_omitted === 'boolean' ? { cached_output_omitted: rec.cached_output_omitted } : {}),
         ...(typeof rec.created_at === 'string' ? { created_at: rec.created_at } : {}),
         ...(typeof rec.expires_at === 'string' ? { expires_at: rec.expires_at } : {}),
         ...(typeof rec.recovery_reason === 'string' ? { recovery_reason: rec.recovery_reason } : {}),
@@ -266,7 +272,7 @@ export function loadLedgerFromFile(path: string): EffectLedger {
   return ledger;
 }
 
-/** Durable store contract for production ledgers (file/SQLite/PG implementors). */
+/** @deprecated Use AsyncBoundaryStore from core/store.ts for multi-replica store contracts. */
 export interface DurableEffectStore {
   load(idempotency_key: string): Promise<EffectRecord | null>;
   save(rec: EffectRecord): Promise<void>;

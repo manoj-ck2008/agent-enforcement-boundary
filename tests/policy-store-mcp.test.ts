@@ -7,15 +7,20 @@ import {
   BoundaryEngine,
   BoundaryError,
   JsonFileBoundaryStore,
+  MemoryBoundaryStore,
   createApprovalToken,
   createBoundary,
   createMcpToolGuard,
   diffPoliciesWithImpact,
   evaluate,
   generateEd25519,
+  hashValue,
   isAttenuated,
+  narrowSelect,
+  redactObject,
   toOtelAttributes,
   validatePolicy,
+  verifyReceipt,
   verifyReceiptChain,
   type Capability,
   type PolicyFile,
@@ -23,6 +28,7 @@ import {
 import { canonicalize } from '../core/capability.js';
 import { filterRows } from '../core/transform.js';
 import { validateBoundaryConfig } from '../core/config.js';
+import { resolveIdentity } from '../core/identity.js';
 import { matchGlob } from '../core/policy.js';
 
 describe('Slice C: Policy predicates (resource/tenant/args/globs), MCP text guard, idempotency UX & BoundaryStore', () => {
@@ -795,5 +801,141 @@ describe('Core hardening regression suite (engine mask-only, sci-notation, depth
       b.engine.execute({ ...okReq, approval_token: createApprovalToken(okReq, pol, { approver: 'lead@acme.com', privateKeyPem: kp.privateKey }) }).state,
       'RECEIPTED',
     );
+  });
+
+  it('enforces capability maximum_classification on allowlisted destinations, re-filters cached replays under tightened policy, and flags >64KB omitted cache (DEF-001/012/013/019)', async () => {
+    const kp = generateEd25519();
+    const pol: PolicyFile = {
+      policy_version: 'eg-cls-v1',
+      rules: [
+        {
+          id: 'crm',
+          permit: true,
+          principal: 'bot',
+          operation: 'customer.read',
+          when: { classification_lte: 'INTERNAL' },
+          transform: { max_rows: 5, allowed_fields: ['id', 'email'] },
+          egress: { allowed_destinations: ['api.crm.example.com'] },
+          effects: 'READ',
+        },
+      ],
+    };
+    const eng = new BoundaryEngine({ policy: pol, privateKeyPem: kp.privateKey, logLevel: 'silent' });
+    assert.throws(
+      () =>
+        eng.execute(
+          {
+            action_id: 'sec-row-1',
+            principal: { type: 'agent', id: 'bot', tenant: 'acme' },
+            resource: 'customer',
+            operation: 'customer.read',
+            classification: 'INTERNAL',
+            destination: 'api.crm.example.com',
+          },
+          [{ id: 1, email: 'a@b.com' }],
+          ['SECRET'],
+        ),
+      /exceeds capability maximum_classification/i,
+    );
+
+    // DEF-013: tightened policy re-filters cached write output without re-running handler
+    const shared = new MemoryBoundaryStore();
+    const polV1: PolicyFile = {
+      policy_version: 'w-v1',
+      rules: [{ id: 'w', permit: true, principal: 'bot', operation: 'billing.charge', transform: { allowed_fields: ['id', 'email'] }, effects: 'PAY' }],
+    };
+    const polV2: PolicyFile = {
+      policy_version: 'w-v2',
+      rules: [{ id: 'w', permit: true, principal: 'bot', operation: 'billing.charge', transform: { allowed_fields: ['id'] }, effects: 'PAY' }],
+    };
+    const b1 = createBoundary({ policy: polV1, privateKeyPem: kp.privateKey, publicKeyPem: kp.publicKey, store: shared });
+    const b2 = createBoundary({ policy: polV2, privateKeyPem: kp.privateKey, publicKeyPem: kp.publicKey, store: shared });
+    let calls = 0;
+    await b1.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-tight', args: { x: 1 } }, async () => {
+      calls++;
+      return { id: 'c1', email: 'alice@example.com' };
+    });
+    const replayTight = await b2.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-tight', args: { x: 1 } }, async () => {
+      calls++;
+      return { id: 'c2', email: 'bob@example.com' };
+    });
+    assert.equal(calls, 1);
+    assert.equal(replayTight.replayed, true);
+    assert.deepEqual(replayTight.data, { id: 'c1' });
+
+    // DEF-019: >64KB write output sets cachedOutputOmitted=true on replay without re-running handler
+    let bigCalls = 0;
+    const huge = 'x'.repeat(70_000);
+    await b1.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-big', args: { big: 1 } }, async () => {
+      bigCalls++;
+      return { id: 'big', email: huge };
+    });
+    const bigReplay = await b1.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-big', args: { big: 1 } }, async () => {
+      bigCalls++;
+      return { id: 'big2', email: huge };
+    });
+    assert.equal(bigCalls, 1);
+    assert.equal(bigReplay.replayed, true);
+    assert.equal(bigReplay.cachedOutputOmitted, true);
+  });
+
+  it('commits Fetch Response status/headers/body to GET receipt output_hash and re-checks policy on 303 POST->GET redirect (DEF-025/026)', async () => {
+    const pol: PolicyFile = {
+      policy_version: 'http-h-v1',
+      rules: [
+        { id: 'get-ok', permit: true, principal: 'bot', operation: 'http.get', egress: { allowed_destinations: ['api.crm.example.com'] }, effects: 'READ' },
+        { id: 'post-ok', permit: true, principal: 'bot', operation: 'http.post', egress: { allowed_destinations: ['api.crm.example.com'] }, effects: 'SEND' },
+      ],
+    };
+    const b = createBoundary({ policy: pol });
+    const r1 = await b.guardFetch({ method: 'GET', url: 'https://api.crm.example.com/a', principal: 'bot' }, async () => new Response('body-one', { status: 200 }));
+    const r2 = await b.guardFetch({ method: 'GET', url: 'https://api.crm.example.com/a', principal: 'bot' }, async () => new Response('body-two', { status: 200 }));
+    assert.notEqual(r1.receipt.output_hash, r2.receipt.output_hash);
+    assert.equal(await r1.response.text(), 'body-one');
+    assert.equal(await r2.response.text(), 'body-two');
+
+    // Redirect method change POST -> GET denied when http.get is not permitted
+    const postOnly = createBoundary({
+      policy: {
+        policy_version: 'post-only',
+        rules: [{ id: 'p', permit: true, principal: 'bot', operation: 'http.post', egress: { allowed_destinations: ['api.crm.example.com'] }, effects: 'SEND' }],
+      },
+    });
+    await assert.rejects(
+      () =>
+        postOnly.guardFetch(
+          { method: 'POST', url: 'https://api.crm.example.com/submit', body: { a: 1 }, principal: 'bot', followRedirects: true },
+          async () => new Response(null, { status: 303, headers: { location: 'https://api.crm.example.com/result' } }),
+        ),
+      /redirect method change/i,
+    );
+  });
+
+  it('redacts sensitive subtrees, validates identity/narrowSelect bounds, and verifies anchored receipt segments safely (DEF-022/035/036/038)', () => {
+    const redacted = redactObject({ ok: 1, secret: { nested: 'raw', arr: [1, 2] }, items: [{ password: 'pw', safe: 'hi' }] });
+    assert.equal(redacted.secret, '[REDACTED]');
+    assert.deepEqual(redacted.items, [{ password: '[REDACTED]', safe: 'hi' }]);
+
+    assert.throws(() => resolveIdentity({ type: 'superadmin' as never, id: 'bot' }), /principal\.type/);
+    assert.throws(() => resolveIdentity({ type: 'agent', id: 'bot', delegated_from: ['bad\x00parent'] }), /control/);
+    assert.throws(() => narrowSelect('SELECT id FROM t', { allowed_fields: ['id'], max_rows: 0 }), /positive integer/);
+    assert.throws(() => narrowSelect('SELECT id FROM t', { allowed_fields: ['id'], max_rows: 5, tenant_field: 'org_id' }), /must both be provided/);
+
+    // Defensive verifyReceipt & anchored chain segment with key resolver
+    assert.equal(verifyReceipt(null as never, 'bad-key'), false);
+    const kp1 = generateEd25519('k1');
+    const kp2 = generateEd25519('k2');
+    const pol: PolicyFile = { policy_version: 'seg', rules: [{ id: 'a', permit: true, principal: 'bot', operation: 'op' }] };
+    const store = new MemoryBoundaryStore();
+    const b1 = createBoundary({ policy: pol, privateKeyPem: kp1.privateKey, publicKeyPem: kp1.publicKey, kid: 'k1', store });
+    const b2 = createBoundary({ policy: pol, privateKeyPem: kp2.privateKey, publicKeyPem: kp2.publicKey, kid: 'k2', store });
+    const r0 = b1.engine.execute({ action_id: '0', principal: { type: 'agent', id: 'bot' }, resource: 'r', operation: 'op' }).receipt!;
+    const r1 = b2.engine.execute({ action_id: '1', principal: { type: 'agent', id: 'bot' }, resource: 'r', operation: 'op' }).receipt!;
+    const seg = verifyReceiptChain([r1], kp2.publicKey, {
+      startSequence: 1,
+      anchorPrevHash: hashValue(r0),
+      resolvePublicKey: (kid) => (kid === 'k1' ? kp1.publicKey : kp2.publicKey),
+    });
+    assert.equal(seg.valid, true);
   });
 });
