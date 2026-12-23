@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "agent-enforcement-boundary"
 version = "1.0.0"
 description = "Zero-dependency Python SDK enforcing AI agent data-plane authorization, SQL AST narrowing, dot-path PII filtering, CIDR SSRF defense, and pre-execution idempotency."
-readme = "../../README.md"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 authors = [{ name = "Manoj Chowdary Kari (AgreliusLabs)" }]

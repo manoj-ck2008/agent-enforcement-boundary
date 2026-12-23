@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // boundary CLI: stable exit codes, human + machine output (--json).
 import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BoundaryEngine } from '../core/engine.js';
-import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies } from '../core/policy.js';
+import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies, diffPoliciesWithImpact } from '../core/policy.js';
 import { verifyReceipt, verifyReceiptChain, generateEd25519 } from '../core/receipts.js';
 import { createApprovalToken } from '../core/approval.js';
 import { validateBoundaryConfig } from '../core/config.js';
 import { pgExplain } from '../adapters/postgres.js';
+import { renderInspectHtml } from './visualize.js';
 import type { PolicyFile, AgentRequest, Receipt } from '../core/types.js';
+
+const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function readJson(p: string): unknown {
   return JSON.parse(readFileSync(p, 'utf8'));
@@ -29,18 +34,18 @@ function helpFor(topic: string): string {
     'policy validate': 'policy validate <policy.json> [--json]: schema check. Exit 2 on invalid.',
     'policy lint': 'policy lint <policy.json> [--json]: static findings (HIGH/WARN/INFO). Exit 0 always.',
     'policy test': 'policy test <policy> <tests.json>: pos/neg/boundary cases. Exit 3 on failure.',
-    'policy diff': 'policy diff <a.json> <b.json> [--json]: added/removed/changed rule ids.',
+    'policy diff': 'policy diff <a.json> <b.json> [--impact] [--json]: added/removed/changed rule ids (and blast-radius findings with --impact).',
     approve: 'approve <policy.json> <request.json> --approver <id> [--key <privkey.pem|keys.json>] [--ttl <sec>]: sign a single-use Ed25519 ApprovalToken.',
     verify: 'verify <receipt.json> --key <pubkey.pem|keys.json> [--json]: Ed25519 verify + expiry. Exit 5 on INVALID.',
     'verify-chain': 'verify-chain <receipts.json> --key <pubkey.pem|keys.json> [--json]: verify ordered receipt hash-chain. Exit 5 on INVALID.',
     replay: 'replay <policy> <request> [--rows rows.json]: prove effectively-once via same idempotency_key. Exit 7 on mismatch.',
-    inspect: 'inspect <file.json> [--json]: pretty-print a receipt/request/policy file (offline, no enforcement).',
-    scan: 'scan [<policy.json>] [--json]: validate + lint one policy (defaults to examples/demo/policy.json).',
-    'diff-policy': 'diff-policy <a.json> <b.json> [--json]: added/removed/changed rule ids (alias of policy diff).',
+    inspect: 'inspect <file.json> [--html] [--json]: inspect a receipt/chain/request/policy file offline (HTML report with --html).',
+    scan: 'scan [<policy.json>] [--json]: validate + lint one policy (exit 2 on validation errors).',
+    'diff-policy': 'diff-policy <a.json> <b.json> [--impact] [--json]: added/removed/changed rule ids (alias of policy diff).',
     policy: 'policy validate|lint|test|diff: validate <p> (exit 2) | lint <p> | test <p> <tests> (exit 3) | diff <a> <b>.',
     help: 'help [command]: this text. Also: <command> --help.',
     benchmark: 'benchmark: reproducible micro-benchmarks (JSON methodology + p50/p95/p99).',
-    conformance: 'conformance [--json]: run 72-vector L0-L7 adversarial conformance suite.',
+    conformance: 'conformance [--json]: run 79-vector L0-L7 adversarial conformance suite.',
     doctor: 'doctor [--json]: runtime + policy + key + config health checks. Exit 6 on failure.',
   };
   return (
@@ -49,9 +54,10 @@ function helpFor(topic: string): string {
   );
 }
 
-function loadKeys(keyFile = '.boundary-keys.json'): { publicKey: string; privateKey: string } {
-  if (existsSync(keyFile)) {
-    const raw = readFileSync(keyFile, 'utf8').trim();
+function loadKeys(keyFile?: string): { publicKey: string; privateKey: string } {
+  const target = keyFile ?? '.boundary-keys.json';
+  if (existsSync(target)) {
+    const raw = readFileSync(target, 'utf8').trim();
     try {
       const parsed = JSON.parse(raw) as { publicKey?: string; privateKey?: string };
       if (parsed.publicKey && parsed.privateKey) return { publicKey: parsed.publicKey, privateKey: parsed.privateKey };
@@ -60,20 +66,23 @@ function loadKeys(keyFile = '.boundary-keys.json'): { publicKey: string; private
     }
     return { publicKey: raw, privateKey: raw };
   }
+  if (keyFile !== undefined) {
+    throw new Error(`signing key file not found: ${keyFile}`);
+  }
   const kp = generateEd25519();
   const keys = { publicKey: kp.publicKey, privateKey: kp.privateKey };
-  writeFileSync(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  writeFileSync(target, JSON.stringify(keys, null, 2), { mode: 0o600 });
   try {
-    chmodSync(keyFile, 0o600);
+    chmodSync(target, 0o600);
   } catch {
     /* best-effort (win32) */
   }
-  console.error(`WARNING: generated DEV-ONLY signing keys at ${keyFile} (mode 0600 best-effort). Never commit.`);
+  console.error(`WARNING: generated DEV-ONLY signing keys at ${target} (mode 0600 best-effort). Never commit.`);
   return keys;
 }
 
 function engineFor(policyPath: string): BoundaryEngine {
-  const keys = loadKeys('.boundary-keys.json');
+  const keys = loadKeys();
   const policy = readJson(policyPath) as PolicyFile;
   return new BoundaryEngine({ policy, privateKeyPem: keys.privateKey, publicKeyPem: keys.publicKey, logLevel: 'warn' });
 }
@@ -94,14 +103,30 @@ if (cmd === 'policy' && argv[1]) {
 } else {
   rest = argv.slice(1);
 }
-const flags = new Set(rest.filter((a) => a.startsWith('--')));
+const flags = new Set<string>();
+const flagMap = new Map<string, string>();
+const positional: string[] = [];
+const valueFlags = new Set(['--rows', '--key', '--approver', '--ttl']);
+for (let i = 0; i < rest.length; i++) {
+  const token = rest[i];
+  if (token.startsWith('--')) {
+    const eq = token.indexOf('=');
+    if (eq > 0) {
+      const name = token.slice(0, eq);
+      flags.add(name);
+      flagMap.set(name, token.slice(eq + 1));
+    } else if (valueFlags.has(token) && i + 1 < rest.length) {
+      flags.add(token);
+      flagMap.set(token, rest[++i]);
+    } else {
+      flags.add(token);
+    }
+  } else {
+    positional.push(token);
+  }
+}
 const json = flags.has('--json');
-const arg = (name: string): string | undefined => {
-  const i = rest.indexOf(name);
-  return i >= 0 ? rest[i + 1] : undefined;
-};
-const flagValues = new Set([arg('--rows'), arg('--key'), arg('--approver'), arg('--ttl')].filter(Boolean));
-const positional = rest.filter((a) => !a.startsWith('--') && !flagValues.has(a));
+const arg = (name: string): string | undefined => flagMap.get(name);
 
 function resolvePubKey(keyFile: string): string {
   const raw = readFileSync(keyFile, 'utf8').trim();
@@ -115,8 +140,16 @@ function resolvePubKey(keyFile: string): string {
 
 async function main(): Promise<number> {
   const key = cmd === 'policy' ? `policy ${sub}` : cmd;
-  if (flags.has('--help')) {
-    console.log(helpFor(key === 'policy ' ? 'policy' : key));
+  if (flags.has('--help') || (cmd === '--help' || cmd === '-h')) {
+    console.log(helpFor(key === 'policy ' ? 'policy' : (cmd === '--help' || cmd === '-h' ? 'help' : key)));
+    if (cmd === '--help' || cmd === '-h' || key === 'help') {
+      console.log(`commands:
+  demo | init | run <policy> <request> [--rows rows.json] [--json]
+  inspect <file> [--html] | policy validate|lint|test|diff <a> <b> [--impact]
+  simulate <policy> <request> | explain <policy> <request> | trace-policy <policy> <request>
+  approve <policy> <request> --approver <id> | verify <receipt> --key <key> | verify-chain <chain> --key <key>
+  scan | replay <policy> <request> | conformance | benchmark | doctor`);
+    }
     return 0;
   }
   switch (key) {
@@ -207,10 +240,22 @@ async function main(): Promise<number> {
     }
     case 'policy diff':
     case 'diff-policy': {
-      const bad = need(positional, 2, `${key} <a.json> <b.json> [--json]`);
+      const bad = need(positional, 2, `${key} <a.json> <b.json> [--impact] [--json]`);
       if (bad !== null) return bad;
       const a = readJson(positional[0]) as PolicyFile;
       const b = readJson(positional[1]) as PolicyFile;
+      if (flags.has('--impact')) {
+        const d = diffPoliciesWithImpact(a, b);
+        const impactLines = d.impact.length
+          ? d.impact.map((it) => `  [${it.severity}] ${it.rule_id} (${it.change}): ${it.summary}`).join('\n')
+          : '  (none)';
+        out(
+          json,
+          d,
+          `added: ${d.added.join(', ') || '(none)'}\nremoved: ${d.removed.join(', ') || '(none)'}\nchanged: ${d.changed.join(', ') || '(none)'}\nimpact:\n${impactLines}`,
+        );
+        return 0;
+      }
       const d = diffPolicies(a, b);
       out(json, d, `added: ${d.added.join(', ') || '(none)'}\nremoved: ${d.removed.join(', ') || '(none)'}\nchanged: ${d.changed.join(', ') || '(none)'}`);
       return 0;
@@ -241,15 +286,15 @@ async function main(): Promise<number> {
       if (cmd === 'run') {
         const eng = engineFor(policyPath);
         try {
-          const demoRows = !rows.length;
+          const explicitRows = rowsPath !== undefined;
           const r = eng.execute(
             req,
-            rows.length ? rows : [{ id: 1, name: 'Ada', status: 'active', ssn: '000-00-0000', tenant: 'acme' }],
+            explicitRows ? rows : [{ id: 1, name: 'Ada', status: 'active', ssn: '000-00-0000', tenant: 'acme' }],
           );
           out(
             json,
             r,
-            `${demoRows ? '[DEMO rows: pass --rows <file> for real backend data]\n' : ''}decision=${r.decision}\neffective_sql=${r.effective_sql}\nreceipt=${r.receipt?.signature.slice(0, 24)}...`,
+            `${!explicitRows ? '[DEMO rows: pass --rows <file> for real backend data]\n' : ''}decision=${r.decision}\neffective_sql=${r.effective_sql}\nreceipt=${r.receipt?.signature.slice(0, 24)}...`,
           );
           return 0;
         } catch (e) {
@@ -271,7 +316,7 @@ async function main(): Promise<number> {
       }
       const policy = readJson(positional[0]) as PolicyFile;
       const req = readJson(positional[1]) as AgentRequest;
-      const keys = loadKeys(arg('--key') ?? '.boundary-keys.json');
+      const keys = loadKeys(arg('--key'));
       const ttl = arg('--ttl') ? Number(arg('--ttl')) : 900;
       const token = createApprovalToken(req, policy, { approver, privateKeyPem: keys.privateKey, ttlSeconds: ttl });
       console.log(JSON.stringify(token, null, 2));
@@ -297,13 +342,23 @@ async function main(): Promise<number> {
     }
     case 'inspect': {
       const r = positional[0] ? readJson(positional[0]) : { hint: 'pass a receipt or request JSON to inspect' };
+      if (flags.has('--html')) {
+        console.log(renderInspectHtml(r, positional[0] ? `Boundary Inspect: ${positional[0]}` : 'Agent Enforcement Boundary Report'));
+        return 0;
+      }
       out(json, r, JSON.stringify(r, null, 2));
       return 0;
     }
     case 'scan': {
       const p = readJson(positional[0] ?? 'examples/demo/policy.json') as PolicyFile;
-      out(json, { errors: validatePolicy(p), findings: lintPolicy(p) }, 'scan complete (see --json)');
-      return 0;
+      const errors = validatePolicy(p);
+      const findings = lintPolicy(p);
+      out(
+        json,
+        { valid: errors.length === 0, errors, findings },
+        errors.length ? `INVALID:\n- ${errors.join('\n- ')}` : (findings.length ? `findings:\n- ${findings.join('\n- ')}` : 'scan clean'),
+      );
+      return errors.length ? 2 : 0;
     }
     case 'replay': {
       const policyPath = positional[0] ?? 'examples/demo/policy.json';
@@ -317,11 +372,12 @@ async function main(): Promise<number> {
         const keyVal = req.idempotency_key ?? req.action_id;
         const r1 = eng.execute({ ...req, action_id: `${req.action_id}-replay-1`, idempotency_key: keyVal }, rows);
         const r2 = eng.execute({ ...req, action_id: `${req.action_id}-replay-2`, idempotency_key: keyVal }, rows);
-        const sameEffect = r1.receipt?.effect_status === r2.receipt?.effect_status;
+        const isWrite = r1.receipt?.effect_status === 'COMMITTED';
+        const sameEffect = r1.receipt?.effect_status === r2.receipt?.effect_status && (!isWrite || r2.replayed === true);
         out(
           json,
-          { ok: sameEffect, first: r1.receipt?.effect_status, second: r2.receipt?.effect_status },
-          sameEffect ? `replay OK: same idempotency_key binds same effect (${r1.receipt?.effect_status})` : 'replay MISMATCH',
+          { ok: sameEffect, first: r1.receipt?.effect_status, second: r2.receipt?.effect_status, replayed: r2.replayed === true },
+          sameEffect ? `replay OK: same idempotency_key binds same effect (${r1.receipt?.effect_status}, replayed=${String(r2.replayed)})` : 'replay MISMATCH',
         );
         return sameEffect ? 0 : 7;
       } catch (e) {
@@ -340,6 +396,13 @@ async function main(): Promise<number> {
       return 0;
     }
     case 'doctor': {
+      const demoPolicyPath = existsSync('examples/demo/policy.json')
+        ? 'examples/demo/policy.json'
+        : resolve(PKG_ROOT, 'examples/demo/policy.json');
+      const demoRequestPath = existsSync('examples/demo/request.json')
+        ? 'examples/demo/request.json'
+        : resolve(PKG_ROOT, 'examples/demo/request.json');
+      const hasGitignore = existsSync('.gitignore');
       const configDetail = (() => {
         if (!existsSync('boundary.json')) return { ok: true, note: 'absent (defaults)' };
         try {
@@ -351,13 +414,13 @@ async function main(): Promise<number> {
       })();
       const checks: [string, boolean][] = [
         ['node>=20', Number(process.versions.node.split('.')[0]) >= 20],
-        ['policy example present', existsSync('examples/demo/policy.json')],
-        ['request example present', existsSync('examples/demo/request.json')],
+        ['policy example present', existsSync(demoPolicyPath)],
+        ['request example present', existsSync(demoRequestPath)],
         [
           'policy example validates',
           (() => {
             try {
-              return validatePolicy(readJson('examples/demo/policy.json') as PolicyFile).length === 0;
+              return validatePolicy(readJson(demoPolicyPath) as PolicyFile).length === 0;
             } catch {
               return false;
             }
@@ -365,8 +428,9 @@ async function main(): Promise<number> {
         ],
         ['keys present or creatable', true],
         [
-          'keys file gitignored (never commit)',
+          hasGitignore ? 'keys file gitignored (never commit)' : 'no local .gitignore (consumer/container mode)',
           (() => {
+            if (!hasGitignore) return true;
             try {
               const gi = readFileSync('.gitignore', 'utf8');
               return gi.split('\n').some((l) => l.trim() === '.boundary-keys.json');

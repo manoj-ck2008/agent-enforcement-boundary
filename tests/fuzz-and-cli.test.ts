@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { narrowSelect, filterRows, checkSsrf, BoundaryError } from '../index.js';
 
 function mulberry32(seed: number): () => number {
@@ -130,5 +133,66 @@ describe('property-based fuzz invariants and CLI smoke checks (Slice 9)', () => 
 
     const demoOut = execFileSync(process.execPath, ['./dist/cli/cli.js', 'demo'], { encoding: 'utf8' });
     assert.ok(demoOut.includes('Demo complete: all 7 data-plane invariants enforced.'));
+  });
+
+  it('CLI preserves empty --rows [], runs doctor outside repo cwd, rejects missing --key, renders safe --html, and reports policy diff --impact', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aeb-cli-'));
+    try {
+      const cliBin = resolve('dist/cli/cli.js');
+      const polPath = resolve('examples/demo/policy.json');
+      const reqPath = resolve('examples/demo/request.json');
+      const emptyRows = join(dir, 'empty.json');
+      writeFileSync(emptyRows, '[]', 'utf8');
+
+      // DEF-054: empty --rows [] must stay empty, never substitute demo Ada row
+      const runOut = execFileSync(process.execPath, [cliBin, 'run', polPath, reqPath, '--rows', emptyRows, '--json'], { encoding: 'utf8' });
+      const parsedRun = JSON.parse(runOut) as { filtered_rows: unknown[] };
+      assert.deepEqual(parsedRun.filtered_rows, []);
+
+      // DEF-031/033: doctor succeeds from an arbitrary consumer cwd
+      const docOut = execFileSync(process.execPath, [cliBin, 'doctor', '--json'], { cwd: dir, encoding: 'utf8' });
+      const parsedDoc = JSON.parse(docOut) as { checks: { name: string; ok: boolean }[] };
+      assert.ok(parsedDoc.checks.every((c) => c.ok), docOut);
+
+      // DEF-030: explicit missing --key must fail rather than creating a new keypair
+      assert.throws(() =>
+        execFileSync(process.execPath, [cliBin, 'approve', polPath, reqPath, '--approver', 'lead@acme.com', '--key', join(dir, 'missing.json')], { stdio: 'pipe' }),
+      );
+
+      // inspect --html escapes untrusted HTML/script strings
+      const xssFile = join(dir, 'xss.json');
+      writeFileSync(xssFile, JSON.stringify({ state: 'DENIED', decision: 'DENY', reason: '<script>alert(1)</script>' }), 'utf8');
+      const htmlOut = execFileSync(process.execPath, [cliBin, 'inspect', xssFile, '--html'], { encoding: 'utf8' });
+      assert.ok(htmlOut.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+      assert.equal(htmlOut.includes('<script>alert(1)</script>'), false);
+
+      // policy diff --impact surfaces security blast radius
+      const polB = join(dir, 'policy-b.json');
+      writeFileSync(
+        polB,
+        JSON.stringify({
+          policy_version: 'demo-v2',
+          default_deny: true,
+          on_error: 'deny',
+          rules: [
+            {
+              id: 'support-search',
+              permit: true,
+              principal: 'support-agent',
+              operation: 'customer.search',
+              when: { purpose: 'customer-support', classification_lte: 'SECRET' },
+              transform: { max_rows: 100, allowed_fields: ['id', 'name', 'status', 'ssn'] },
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const diffOut = execFileSync(process.execPath, [cliBin, 'policy', 'diff', polPath, polB, '--impact', '--json'], { encoding: 'utf8' });
+      const parsedDiff = JSON.parse(diffOut) as { impact: { severity: string; summary: string }[] };
+      assert.ok(parsedDiff.impact.some((i) => i.severity === 'HIGH'));
+      assert.ok(parsedDiff.impact.some((i) => i.summary.includes('max_rows')));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

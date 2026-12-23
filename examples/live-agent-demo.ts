@@ -280,7 +280,10 @@ export async function runLiveDemo(): Promise<void> {
   console.log('Demo complete: all 7 data-plane invariants enforced.');
 }
 
-if (import.meta.url.endsWith('live-agent-demo.js')) {
+import { pathToFileURL } from 'node:url';
+
+const isDirectRun = process.argv[1] ? pathToFileURL(process.argv[1]).href === import.meta.url : false;
+if (isDirectRun) {
   runLiveDemo().catch((e) => {
     console.error(e);
     process.exit(1);

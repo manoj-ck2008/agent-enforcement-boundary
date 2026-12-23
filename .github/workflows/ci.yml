@@ -34,14 +34,19 @@ jobs:
           npm install --no-audit --no-fund "./$archive"
           ./node_modules/.bin/boundary conformance
           ./node_modules/.bin/boundary benchmark
+          ./node_modules/.bin/boundary doctor
       - run: git diff --check
 
   verify-python:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover -s sdk/python/tests -v
       - run: python sdk/python/boundary_sdk/__init__.py
+      - run: pip install --no-build-isolation --no-deps ./sdk/python

@@ -153,7 +153,10 @@ export async function runBenchmark(): Promise<void> {
   console.log(JSON.stringify(report, null, 2));
 }
 
-if (import.meta.url.endsWith('run.js')) {
+import { pathToFileURL } from 'node:url';
+
+const isDirectRun = process.argv[1] ? pathToFileURL(process.argv[1]).href === import.meta.url : false;
+if (isDirectRun) {
   runBenchmark().catch((e) => {
     console.error(e);
     process.exit(1);
