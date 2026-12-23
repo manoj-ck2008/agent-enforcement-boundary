@@ -29,9 +29,9 @@ python -m unittest discover -s sdk/python/tests -v
 
 Before opening a pull request, ensure all checks exit `0`:
 1. `npm run lint` (strict TypeScript typecheck)
-2. `npm test` (143 TypeScript tests across 39 suites)
-3. `npm run conformance` (`72/72` adversarial L0-L7 vectors passing)
+2. `npm test` (153 TypeScript tests across 40 suites)
+3. `npm run conformance` (`79/79` adversarial L0-L7 vectors passing)
 4. `npm run benchmark` (all p99 CI gates `true`)
 5. `npm run demo` (all 7 live attack/defense scenarios pass)
-6. `python -m unittest discover -s sdk/python/tests -v` (8 Python SDK unit tests passing)
+6. `python -m unittest discover -s sdk/python/tests -v` (11 Python SDK unit tests passing)
 7. `npm pack --dry-run` (verify no secret files or `.boundary-keys.json` are included)

@@ -580,6 +580,27 @@ class TestPythonBoundarySdk(unittest.TestCase):
                 lambda _u, _i: {"status_code": 200},
             )
 
+    def test_shared_core_parity_fixture(self) -> None:
+        fx_path = Path(__file__).resolve().parents[3] / "tests/fixtures/core-parity.json"
+        fx = json.loads(fx_path.read_text(encoding="utf-8"))
+        for c in fx["policy_cases"]:
+            with self.subTest(policy_case=c["name"]):
+                self.assertEqual(b.evaluate(fx["policy"], c["req"])["decision"], c["expect"])
+        for sql in fx["sql_reject"]:
+            with self.subTest(sql_reject=sql):
+                with self.assertRaises(ValueError):
+                    b.narrow_select(sql, ["id"], 5)
+        for rw in fx["sql_rewrite"]:
+            with self.subTest(sql_rewrite=rw["sql"]):
+                res = b.narrow_select(rw["sql"], rw["allowed_fields"], rw["max_rows"])
+                self.assertEqual(res["effective_sql"], rw["expected"])
+        for fc in fx["filter_cases"]:
+            self.assertEqual(b.filter_rows(fc["rows"], fc["allowed_fields"]), fc["expected"])
+        for url in fx["ssrf_reject"]:
+            with self.subTest(ssrf_reject=url):
+                with self.assertRaises(ValueError):
+                    b.check_ssrf(url)
+
 
 if __name__ == "__main__":
     unittest.main()

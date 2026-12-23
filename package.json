@@ -46,6 +46,10 @@
       "types": "./dist/adapters/ai-sdk.d.ts",
       "import": "./dist/adapters/ai-sdk.js"
     },
+    "./a2a": {
+      "types": "./dist/adapters/a2a.d.ts",
+      "import": "./dist/adapters/a2a.js"
+    },
     "./sql": {
       "types": "./dist/core/sql-ast.d.ts",
       "import": "./dist/core/sql-ast.js"
@@ -70,6 +74,7 @@
     "dist/cli/**/*.d.ts",
     "dist/examples/**/*.js",
     "dist/examples/**/*.d.ts",
+    "examples/demo/*.json",
     "LICENSE",
     "README.md",
     "ARCHITECTURE.md",
