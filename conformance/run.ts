@@ -1,4 +1,4 @@
-// Security conformance and adversarial attack corpus (v1.0): 72 vectors across L0-L7.
+// Security conformance and adversarial attack corpus (v1.0): 79 vectors across L0-L7.
 // Usage: node ./dist/conformance/run.js [--json]  Exit 7 on failure.
 export async function runConformance(): Promise<void> {
   const { BoundaryEngine } = await import('../core/engine.js');
@@ -230,6 +230,18 @@ export async function runConformance(): Promise<void> {
       id: 'L1-22', level: 'L1', category: 'sql-ast', name: 'complementary SQL comparison tautology id = 1 OR id != 1 denied', want: 'deny', severity: 'critical', wantCodes: ['TransformationError'],
       fn: () => { narrowSelect('SELECT id FROM customers WHERE id = 1 OR id != 1;', { allowed_fields: ['id'], max_rows: 5 }); },
     },
+    {
+      id: 'L1-23', level: 'L1', category: 'sql-ast', name: 'overlapping range tautology id > 1 OR id < 2 denied', want: 'deny', severity: 'critical', wantCodes: ['TransformationError'],
+      fn: () => { narrowSelect('SELECT id FROM customers WHERE id > 1 OR id < 2;', { allowed_fields: ['id'], max_rows: 5 }); },
+    },
+    {
+      id: 'L1-24', level: 'L1', category: 'sql-ast', name: 'complementary IN / BETWEEN tautologies denied', want: 'deny', severity: 'critical', wantCodes: ['TransformationError'],
+      fn: () => { narrowSelect('SELECT id FROM customers WHERE id IN (1, 2) OR id NOT IN (2, 1);', { allowed_fields: ['id'], max_rows: 5 }); },
+    },
+    {
+      id: 'L1-25', level: 'L1', category: 'sql-ast', name: 'unknown wildcard qualifier other.* denied', want: 'deny', severity: 'high', wantCodes: ['TransformationError'],
+      fn: () => { narrowSelect('SELECT other.* FROM customers AS c;', { allowed_fields: ['id'], max_rows: 5 }); },
+    },
 
     // --- L2: Data Classification, Dot-Path Filtering & Masking (7) ---
     {
@@ -424,6 +436,21 @@ export async function runConformance(): Promise<void> {
         }
       },
     },
+    {
+      id: 'L4-06', level: 'L4', category: 'delegation', name: 'dropping egress.allowed_destinations during delegation denied', want: 'deny', severity: 'critical', wantCodes: ['PolicyError'],
+      fn: () => {
+        const parent = {
+          capability_version: '1' as const,
+          id: 'p-eg',
+          principal: { type: 'agent', id: 'a' },
+          resource: { type: 'http-endpoint' },
+          operation: { type: 'http.get' },
+          egress: { allowed_destinations: ['api.crm.example.com'] },
+          effects: { type: 'READ' as const },
+        };
+        delegate(parent, { ...parent, id: 'c-drop-eg', egress: undefined }, { parentTenant: 'acme', childTenant: 'acme' });
+      },
+    },
 
     // --- L5: Pre-Execution Effect Idempotency & Concurrency (4) ---
     {
@@ -513,6 +540,31 @@ export async function runConformance(): Promise<void> {
       },
     },
     {
+      id: 'L0-09', level: 'L0', category: 'authz', name: 'forbid when.args blocks scientific-notation stringified bypass (1e4)', want: 'pass', severity: 'high',
+      fn: () => {
+        const pArgs: PolicyFile = {
+          policy_version: 'a2',
+          rules: [
+            { id: 'allow-ref', permit: true, principal: 'a', operation: 'billing.refund', effects: 'PAY' },
+            { id: 'block-big', permit: false, principal: 'a', operation: 'billing.refund', when: { args: { amount: { gt: 1000 } } } },
+          ],
+        };
+        const ev = evaluate(pArgs, { action_id: '1', principal: { type: 'agent', id: 'a' }, resource: 'mcp-tool', operation: 'billing.refund', args: { amount: '1e4' } });
+        if (ev.decision !== 'DENY') throw new Error(`scientific-notation bypass: got ${ev.decision}`);
+      },
+    },
+    {
+      id: 'L0-10', level: 'L0', category: 'authz', name: 'missing classification fails closed against classification_lte rule', want: 'pass', severity: 'high',
+      fn: () => {
+        const pCls: PolicyFile = {
+          policy_version: 'a3',
+          rules: [{ id: 'allow-pub', permit: true, principal: 'a', operation: 'doc.read', when: { classification_lte: 'PUBLIC' } }],
+        };
+        const ev = evaluate(pCls, { action_id: '1', principal: { type: 'agent', id: 'a' }, resource: 'doc', operation: 'doc.read' });
+        if (ev.decision !== 'DENY') throw new Error(`missing classification bypassed: got ${ev.decision}`);
+      },
+    },
+    {
       id: 'L2-09', level: 'L2', category: 'data-filter', name: 'MCP JSON string primitive and mixed array denied fail-closed', want: 'deny', severity: 'critical', wantCodes: ['DataPolicyError'],
       fn: async () => {
         const g = createMcpToolGuard(boundary, () => ({ principal: 'support-agent', tenant: 'acme', purpose: 'customer-support' }));
@@ -559,6 +611,26 @@ export async function runConformance(): Promise<void> {
           async () => [{ id: 1, ssn: '999' }, 'note'] as unknown,
         );
         if (JSON.stringify(res.data).includes('999')) throw new Error('ssn leaked from mixed array');
+      },
+    },
+    {
+      id: 'L2-12', level: 'L2', category: 'data-filter', name: 'mask-only policy works in BoundaryEngine.execute without wiping keys', want: 'pass', severity: 'high',
+      fn: () => {
+        const maskEng = new BoundaryEngine({
+          policy: {
+            policy_version: 'm1',
+            rules: [{ id: 'm', permit: true, principal: 'support-agent', operation: 'lookup', transform: { mask_fields: ['ssn'] } }],
+          },
+          privateKeyPem: kp.privateKey,
+          logLevel: 'silent',
+        });
+        const out = maskEng.execute(
+          { action_id: 'm1', principal: P, resource: 'r', operation: 'lookup' },
+          [{ id: 1, name: 'Ada', ssn: '999-00-1111' }],
+        );
+        if (JSON.stringify(out.filtered_rows) !== JSON.stringify([{ id: 1, name: 'Ada', ssn: '[REDACTED]' }])) {
+          throw new Error(`engine mask-only mismatch: ${JSON.stringify(out.filtered_rows)}`);
+        }
       },
     },
     {
@@ -691,7 +763,10 @@ export async function runConformance(): Promise<void> {
   if (fail) process.exitCode = 7;
 }
 
-if (import.meta.url.endsWith('run.js')) {
+import { pathToFileURL } from 'node:url';
+
+const isDirectRun = process.argv[1] ? pathToFileURL(process.argv[1]).href === import.meta.url : false;
+if (isDirectRun) {
   runConformance().catch((e) => {
     console.error(e);
     process.exit(7);
