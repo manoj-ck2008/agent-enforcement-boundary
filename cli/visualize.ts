@@ -43,11 +43,12 @@ function detectVerdict(data: unknown): { label: string; tone: VerdictTone; subti
   if (decision === 'DENY' || (state !== '' && !HAPPY_PATH.includes(state as (typeof HAPPY_PATH)[number]))) {
     return { label: state || 'Denied', tone: 'denied', subtitle: typeof d.reason === 'string' ? d.reason : 'Blocked fail-closed at boundary' };
   }
-  if (decision === 'TRANSFORM') {
-    return { label: state || 'Transformed', tone: 'transform', subtitle: typeof d.reason === 'string' ? d.reason : 'Query and response narrowed' };
+  if (state === 'RECEIPTED' || decision === 'ALLOW' || typeof d.signature === 'string') {
+    const label = state === 'RECEIPTED' ? 'Receipted' : decision === 'TRANSFORM' ? 'Transformed' : decision || 'Signed receipt';
+    return { label, tone: 'verified', subtitle: typeof d.reason === 'string' ? d.reason : 'Cryptographically attested execution' };
   }
-  if (decision === 'ALLOW' || state === 'RECEIPTED' || typeof d.signature === 'string') {
-    return { label: state || decision || 'Signed receipt', tone: 'verified', subtitle: typeof d.reason === 'string' ? d.reason : 'Cryptographically attested execution' };
+  if (decision === 'TRANSFORM') {
+    return { label: 'Transformed', tone: 'transform', subtitle: typeof d.reason === 'string' ? d.reason : 'Query and response narrowed' };
   }
   if (Array.isArray(d.rules)) {
     return { label: 'Policy', tone: 'neutral', subtitle: `Version ${String(d.policy_version ?? 'unversioned')} (${d.rules.length} rules)` };

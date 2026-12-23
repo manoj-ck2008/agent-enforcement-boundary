@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // boundary CLI: stable exit codes, human + machine output (--json).
 import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BoundaryEngine } from '../core/engine.js';
 import { evaluate, validatePolicy, lintPolicy, explain, policyHash, tracePolicy, diffPolicies, diffPoliciesWithImpact } from '../core/policy.js';
@@ -348,7 +348,8 @@ async function main(): Promise<number> {
     case 'inspect': {
       const r = positional[0] ? readJson(positional[0]) : { hint: 'pass a receipt or request JSON to inspect' };
       if (flags.has('--html')) {
-        console.log(renderInspectHtml(r, positional[0] ? `Boundary Inspect: ${positional[0]}` : 'Agent Enforcement Boundary Report'));
+        const label = positional[0] ? basename(positional[0]) : '';
+        console.log(renderInspectHtml(r, label ? `Boundary Inspect: ${label}` : 'Agent Enforcement Boundary Report'));
         return 0;
       }
       out(json, r, JSON.stringify(r, null, 2));

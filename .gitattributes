@@ -1,5 +1,6 @@
 # Enforce consistent line endings and diff behavior (strict)
 * text=auto eol=crlf
+cli/cli.ts text eol=lf
 *.sh text eol=lf
 *.ps1 text eol=crlf
 *.png binary
