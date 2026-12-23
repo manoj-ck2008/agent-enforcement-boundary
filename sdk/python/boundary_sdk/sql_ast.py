@@ -798,6 +798,29 @@ def _as_numeric_range(expr: dict) -> tuple[dict, str, float] | None:
 
 
 def _are_overlapping_range_tautology(a: dict, b: dict) -> bool:
+    ca, cb = _canonicalize_cmp(a), _canonicalize_cmp(b)
+    # x != c1 OR x != c2 with distinct non-null literals
+    if (
+        ca["op"] in ("!=", "<>")
+        and cb["op"] in ("!=", "<>")
+        and _same_operand(ca["left"], cb["left"])
+        and ca["right"]["kind"] == "literal"
+        and cb["right"]["kind"] == "literal"
+        and ca["right"]["value_type"] != "null"
+        and cb["right"]["value_type"] != "null"
+        and not _same_cmp_operand(ca["right"], cb["right"])
+    ):
+        return True
+    # x <= c OR x != c  /  x >= c OR x != c
+    for one, other in ((ca, cb), (cb, ca)):
+        if (
+            one["op"] in ("<=", ">=")
+            and other["op"] in ("!=", "<>")
+            and _same_operand(one["left"], other["left"])
+            and _same_cmp_operand(one["right"], other["right"])
+        ):
+            return True
+
     ra, rb = _as_numeric_range(a), _as_numeric_range(b)
     if ra is None or rb is None or not _same_operand(ra[0], rb[0]):
         return False

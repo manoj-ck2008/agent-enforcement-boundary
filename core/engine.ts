@@ -425,7 +425,19 @@ export class BoundaryEngine {
       // Re-apply current release rules (field filtering/masking + egress) to cached results without re-executing handler.
       const allowedFields = capability.constraints?.allowed_fields;
       const maskFields = capability.constraints?.mask_fields;
-      const baseRows = cached?.filtered_rows ?? [];
+      const isPlainObj = (v: unknown): v is Record<string, unknown> => {
+        if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+        const p = Object.getPrototypeOf(v);
+        return p === Object.prototype || p === null;
+      };
+      let baseRows = cached?.filtered_rows ?? [];
+      if (baseRows.length === 0 && cached?.raw !== undefined && (allowedFields !== undefined || (maskFields && maskFields.length > 0))) {
+        if (Array.isArray(cached.raw) && cached.raw.every(isPlainObj)) {
+          baseRows = cached.raw;
+        } else if (isPlainObj(cached.raw)) {
+          baseRows = [cached.raw];
+        }
+      }
       let filtered: Record<string, unknown>[];
       let removedResponseFields: string[];
       if (allowedFields === undefined && maskFields && maskFields.length > 0) {

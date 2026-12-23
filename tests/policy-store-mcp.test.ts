@@ -863,6 +863,26 @@ describe('Core hardening regression suite (engine mask-only, sci-notation, depth
     assert.equal(replayTight.replayed, true);
     assert.deepEqual(replayTight.data, { id: 'c1' });
 
+    // Unconstrained -> allowed_fields policy upgrade preserves allowed fields from cached raw object
+    const storeUp = new MemoryBoundaryStore();
+    const bOpen = createBoundary({
+      policy: { policy_version: 'open', rules: [{ id: 'w', permit: true, principal: 'bot', operation: 'billing.charge', effects: 'PAY' }] },
+      privateKeyPem: kp.privateKey,
+      publicKeyPem: kp.publicKey,
+      store: storeUp,
+    });
+    const bNarrow = createBoundary({ policy: polV2, privateKeyPem: kp.privateKey, publicKeyPem: kp.publicKey, store: storeUp });
+    await bOpen.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-up', args: { x: 1 } }, async () => ({
+      id: 'c9',
+      email: 'secret@example.com',
+    }));
+    const upReplay = await bNarrow.guardTool({ tool: 'billing.charge', principal: 'bot', idempotency_key: 'k-up', args: { x: 1 } }, async () => ({
+      id: 'c10',
+      email: 'never@example.com',
+    }));
+    assert.equal(upReplay.replayed, true);
+    assert.deepEqual(upReplay.data, { id: 'c9' });
+
     // DEF-019: >64KB write output sets cachedOutputOmitted=true on replay without re-running handler
     let bigCalls = 0;
     const huge = 'x'.repeat(70_000);
